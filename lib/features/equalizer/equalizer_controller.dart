@@ -180,9 +180,7 @@ class EqualizerNotifier extends StateNotifier<EqualizerState> {
   }) async {
     if (index < 0 || index >= state.parametricBands.length) return;
     final band = state.parametricBands[index].copyWith(
-      freqHz: freqHz == null
-          ? null
-          : freqHz.clamp(peqMinFreqHz, peqMaxFreqHz).round(),
+      freqHz: freqHz?.clamp(peqMinFreqHz, peqMaxFreqHz).round(),
       gainDb: gainDb?.clamp(-peqMaxGainDb, peqMaxGainDb),
       q: q?.clamp(peqMinQ, peqMaxQ),
       enabled: enabled,
