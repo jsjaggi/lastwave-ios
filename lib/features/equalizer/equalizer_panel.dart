@@ -781,240 +781,6 @@ class _WaveEqualizerPanelState extends ConsumerState<WaveEqualizerPanel> {
       ),
     );
   }
-}
-
-/// Custom interactive vertical mixing console equalizer band.
-class _VerticalEqBand extends StatelessWidget {
-  final int index;
-  final int freqHz;
-  final double gainDb;
-  final bool enabled;
-  final bool dark;
-  final ValueChanged<double> onChanged;
-  final VoidCallback onReset;
-
-  static const double kTrackHeight = 150.0;
-
-  const _VerticalEqBand({
-    required this.index,
-    required this.freqHz,
-    required this.gainDb,
-    required this.enabled,
-    required this.dark,
-    required this.onChanged,
-    required this.onReset,
-  });
-
-  void _handleDrag(Offset localPos) {
-    if (!enabled) return;
-    // localPos.dy ranges from 0 (top = +eqMaxGainDb) to kTrackHeight (bottom = -eqMaxGainDb)
-    final clampedY = localPos.dy.clamp(0.0, kTrackHeight);
-    final norm = 1.0 - (clampedY / kTrackHeight); // 0.0 at bottom, 1.0 at top
-    final gain = (norm * 2.0 - 1.0) * eqMaxGainDb; // -eqMaxGainDb .. +eqMaxGainDb
-    final rounded = (gain * 10).round() / 10.0;
-    onChanged(rounded);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final isNonZero = gainDb.abs() >= 0.05;
-    final gainText = gainDb > 0
-        ? '+${gainDb.toStringAsFixed(1)}'
-        : (gainDb < 0 ? gainDb.toStringAsFixed(1) : '0.0');
-
-    // Calculate thumb position along track
-    // normGain ranges from -1.0 (-8dB) to +1.0 (+8dB)
-    final normGain = (gainDb / eqMaxGainDb).clamp(-1.0, 1.0);
-    // 0 dB is at half height
-    final zeroY = kTrackHeight / 2;
-    final thumbY = zeroY - (normGain * zeroY);
-
-    Color activeColor;
-    if (gainDb > 0) {
-      activeColor = WaveColors.defaultAccent;
-    } else if (gainDb < 0) {
-      activeColor = const Color(0xFF42A5F5);
-    } else {
-      activeColor = waveTextSecondary(context);
-    }
-
-    return Expanded(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          // dB Readout (double tap to reset)
-          GestureDetector(
-            onDoubleTap: onReset,
-            child: SizedBox(
-              height: 18,
-              child: Center(
-                child: Text(
-                  gainText,
-                  style: WaveType.meta.copyWith(
-                    fontSize: 9.5,
-                    fontWeight: isNonZero ? FontWeight.w700 : FontWeight.normal,
-                    color: isNonZero && enabled
-                        ? activeColor
-                        : waveTextSecondary(context).withValues(alpha: 0.6),
-                  ),
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(height: 6),
-
-          // Interactive Track and Thumb
-          MouseRegion(
-            cursor: enabled
-                ? SystemMouseCursors.click
-                : SystemMouseCursors.basic,
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onVerticalDragStart: (d) => _handleDrag(d.localPosition),
-              onVerticalDragUpdate: (d) => _handleDrag(d.localPosition),
-              onTapDown: (d) => _handleDrag(d.localPosition),
-              onDoubleTap: onReset,
-              child: SizedBox(
-                width: Platform.isIOS ? 44 : 32,
-                height: kTrackHeight,
-                child: Stack(
-                  alignment: Alignment.center,
-                  clipBehavior: Clip.none,
-                  children: [
-                    // Background track rail
-                    Container(
-                      width: 5,
-                      height: kTrackHeight,
-                      decoration: BoxDecoration(
-                        color: dark
-                            ? const Color(0xFF1B1B1B)
-                            : const Color(0xFFE2E2E2),
-                        borderRadius: BorderRadius.circular(2.5),
-                        border: Border.all(
-                          color: dark
-                              ? Colors.white.withValues(alpha: 0.06)
-                              : Colors.black.withValues(alpha: 0.06),
-                          width: 0.5,
-                        ),
-                      ),
-                    ),
-
-                    // 0 dB center reference line notch
-                    Positioned(
-                      top: zeroY - 0.75,
-                      child: Container(
-                        width: 14,
-                        height: 1.5,
-                        decoration: BoxDecoration(
-                          color: dark
-                              ? Colors.white.withValues(alpha: 0.22)
-                              : Colors.black.withValues(alpha: 0.22),
-                          borderRadius: BorderRadius.circular(1),
-                        ),
-                      ),
-                    ),
-
-                    // Bipolar active fill bar
-                    if (isNonZero && enabled)
-                      Positioned(
-                        top: gainDb > 0 ? thumbY : zeroY,
-                        height: gainDb > 0 ? (zeroY - thumbY) : (thumbY - zeroY),
-                        child: Container(
-                          width: 5,
-                          decoration: BoxDecoration(
-                            color: activeColor,
-                            borderRadius: BorderRadius.circular(2.5),
-                            boxShadow: [
-                              BoxShadow(
-                                color: activeColor.withValues(alpha: 0.4),
-                                blurRadius: 4,
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-
-                    // Draggable knob / thumb
-                    Positioned(
-                      top: thumbY - 8,
-                      child: Container(
-                        width: 16,
-                        height: 16,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: dark
-                              ? const Color(0xFF181818)
-                              : Colors.white,
-                          border: Border.all(
-                            color: enabled
-                                ? (isNonZero
-                                    ? activeColor
-                                    : (dark
-                                        ? Colors.white.withValues(alpha: 0.7)
-                                        : Colors.black.withValues(alpha: 0.87)))
-                                : waveTextSecondary(context).withValues(alpha: 0.4),
-                            width: 2,
-                          ),
-                          boxShadow: [
-                            BoxShadow(
-                              color: Colors.black.withValues(alpha: 0.35),
-                              blurRadius: 4,
-                              offset: const Offset(0, 1),
-                            ),
-                          ],
-                        ),
-                        child: Center(
-                          child: Container(
-                            width: 4,
-                            height: 4,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: enabled && isNonZero
-                                  ? activeColor
-                                  : (dark
-                                      ? Colors.white.withValues(alpha: 0.38)
-                                      : Colors.black.withValues(alpha: 0.38)),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(height: 6),
-
-          // Frequency label badge (double-click to reset)
-          GestureDetector(
-            onDoubleTap: onReset,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(4),
-                color: dark
-                    ? Colors.white.withValues(alpha: 0.04)
-                    : Colors.black.withValues(alpha: 0.03),
-              ),
-              child: Text(
-                eqBandLabel(freqHz),
-                style: WaveType.label.copyWith(
-                  fontSize: 10,
-                  color: isNonZero && enabled
-                      ? waveTextPrimary(context)
-                      : waveTextSecondary(context),
-                  fontWeight: isNonZero && enabled
-                      ? FontWeight.w600
-                      : FontWeight.normal,
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
   // -- Parametric view -------------------------------------------------------
 
   Widget _buildParametricView(
@@ -1415,6 +1181,240 @@ class _VerticalEqBand extends StatelessWidget {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// Custom interactive vertical mixing console equalizer band.
+class _VerticalEqBand extends StatelessWidget {
+  final int index;
+  final int freqHz;
+  final double gainDb;
+  final bool enabled;
+  final bool dark;
+  final ValueChanged<double> onChanged;
+  final VoidCallback onReset;
+
+  static const double kTrackHeight = 150.0;
+
+  const _VerticalEqBand({
+    required this.index,
+    required this.freqHz,
+    required this.gainDb,
+    required this.enabled,
+    required this.dark,
+    required this.onChanged,
+    required this.onReset,
+  });
+
+  void _handleDrag(Offset localPos) {
+    if (!enabled) return;
+    // localPos.dy ranges from 0 (top = +eqMaxGainDb) to kTrackHeight (bottom = -eqMaxGainDb)
+    final clampedY = localPos.dy.clamp(0.0, kTrackHeight);
+    final norm = 1.0 - (clampedY / kTrackHeight); // 0.0 at bottom, 1.0 at top
+    final gain = (norm * 2.0 - 1.0) * eqMaxGainDb; // -eqMaxGainDb .. +eqMaxGainDb
+    final rounded = (gain * 10).round() / 10.0;
+    onChanged(rounded);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isNonZero = gainDb.abs() >= 0.05;
+    final gainText = gainDb > 0
+        ? '+${gainDb.toStringAsFixed(1)}'
+        : (gainDb < 0 ? gainDb.toStringAsFixed(1) : '0.0');
+
+    // Calculate thumb position along track
+    // normGain ranges from -1.0 (-8dB) to +1.0 (+8dB)
+    final normGain = (gainDb / eqMaxGainDb).clamp(-1.0, 1.0);
+    // 0 dB is at half height
+    final zeroY = kTrackHeight / 2;
+    final thumbY = zeroY - (normGain * zeroY);
+
+    Color activeColor;
+    if (gainDb > 0) {
+      activeColor = WaveColors.defaultAccent;
+    } else if (gainDb < 0) {
+      activeColor = const Color(0xFF42A5F5);
+    } else {
+      activeColor = waveTextSecondary(context);
+    }
+
+    return Expanded(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // dB Readout (double tap to reset)
+          GestureDetector(
+            onDoubleTap: onReset,
+            child: SizedBox(
+              height: 18,
+              child: Center(
+                child: Text(
+                  gainText,
+                  style: WaveType.meta.copyWith(
+                    fontSize: 9.5,
+                    fontWeight: isNonZero ? FontWeight.w700 : FontWeight.normal,
+                    color: isNonZero && enabled
+                        ? activeColor
+                        : waveTextSecondary(context).withValues(alpha: 0.6),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 6),
+
+          // Interactive Track and Thumb
+          MouseRegion(
+            cursor: enabled
+                ? SystemMouseCursors.click
+                : SystemMouseCursors.basic,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onVerticalDragStart: (d) => _handleDrag(d.localPosition),
+              onVerticalDragUpdate: (d) => _handleDrag(d.localPosition),
+              onTapDown: (d) => _handleDrag(d.localPosition),
+              onDoubleTap: onReset,
+              child: SizedBox(
+                width: Platform.isIOS ? 44 : 32,
+                height: kTrackHeight,
+                child: Stack(
+                  alignment: Alignment.center,
+                  clipBehavior: Clip.none,
+                  children: [
+                    // Background track rail
+                    Container(
+                      width: 5,
+                      height: kTrackHeight,
+                      decoration: BoxDecoration(
+                        color: dark
+                            ? const Color(0xFF1B1B1B)
+                            : const Color(0xFFE2E2E2),
+                        borderRadius: BorderRadius.circular(2.5),
+                        border: Border.all(
+                          color: dark
+                              ? Colors.white.withValues(alpha: 0.06)
+                              : Colors.black.withValues(alpha: 0.06),
+                          width: 0.5,
+                        ),
+                      ),
+                    ),
+
+                    // 0 dB center reference line notch
+                    Positioned(
+                      top: zeroY - 0.75,
+                      child: Container(
+                        width: 14,
+                        height: 1.5,
+                        decoration: BoxDecoration(
+                          color: dark
+                              ? Colors.white.withValues(alpha: 0.22)
+                              : Colors.black.withValues(alpha: 0.22),
+                          borderRadius: BorderRadius.circular(1),
+                        ),
+                      ),
+                    ),
+
+                    // Bipolar active fill bar
+                    if (isNonZero && enabled)
+                      Positioned(
+                        top: gainDb > 0 ? thumbY : zeroY,
+                        height: gainDb > 0 ? (zeroY - thumbY) : (thumbY - zeroY),
+                        child: Container(
+                          width: 5,
+                          decoration: BoxDecoration(
+                            color: activeColor,
+                            borderRadius: BorderRadius.circular(2.5),
+                            boxShadow: [
+                              BoxShadow(
+                                color: activeColor.withValues(alpha: 0.4),
+                                blurRadius: 4,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+
+                    // Draggable knob / thumb
+                    Positioned(
+                      top: thumbY - 8,
+                      child: Container(
+                        width: 16,
+                        height: 16,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: dark
+                              ? const Color(0xFF181818)
+                              : Colors.white,
+                          border: Border.all(
+                            color: enabled
+                                ? (isNonZero
+                                    ? activeColor
+                                    : (dark
+                                        ? Colors.white.withValues(alpha: 0.7)
+                                        : Colors.black.withValues(alpha: 0.87)))
+                                : waveTextSecondary(context).withValues(alpha: 0.4),
+                            width: 2,
+                          ),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.35),
+                              blurRadius: 4,
+                              offset: const Offset(0, 1),
+                            ),
+                          ],
+                        ),
+                        child: Center(
+                          child: Container(
+                            width: 4,
+                            height: 4,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: enabled && isNonZero
+                                  ? activeColor
+                                  : (dark
+                                      ? Colors.white.withValues(alpha: 0.38)
+                                      : Colors.black.withValues(alpha: 0.38)),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 6),
+
+          // Frequency label badge (double-click to reset)
+          GestureDetector(
+            onDoubleTap: onReset,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(4),
+                color: dark
+                    ? Colors.white.withValues(alpha: 0.04)
+                    : Colors.black.withValues(alpha: 0.03),
+              ),
+              child: Text(
+                eqBandLabel(freqHz),
+                style: WaveType.label.copyWith(
+                  fontSize: 10,
+                  color: isNonZero && enabled
+                      ? waveTextPrimary(context)
+                      : waveTextSecondary(context),
+                  fontWeight: isNonZero && enabled
+                      ? FontWeight.w600
+                      : FontWeight.normal,
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }

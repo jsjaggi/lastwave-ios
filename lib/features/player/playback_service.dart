@@ -4400,6 +4400,7 @@ class PrefsHandle {
   bool get wasapiExclusive => _prefs.wasapiExclusive;
   String get loudnessMode => _prefs.loudnessMode;
   String get headphoneProfile => _prefs.headphoneProfile;
+  bool get skipSilenceEnabled => _prefs.skipSilenceEnabled;
   bool get autoMixEnabled => _prefs.autoMixEnabled;
   int get autoMixSeconds => _prefs.autoMixSeconds;
   bool get autoMixSpectral => _prefs.autoMixSpectral;
