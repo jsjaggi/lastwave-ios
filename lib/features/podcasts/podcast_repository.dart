@@ -146,31 +146,40 @@ final podcastProgressCoordinatorProvider = Provider<void>((ref) {
     if (track == null) return;
     final id = track.videoId;
     if (id.isEmpty) return;
-    final db = ref.read(databaseProvider);
-    final row = db.podcastProgress(id);
-    if (row == null) return;
-    final resume = db.podcastResumeMs(id);
-    if (seekedFor != id &&
-        next.isPlaying &&
-        next.position < const Duration(seconds: 2) &&
-        resume > 8000) {
-      seekedFor = id;
-      ref
-          .read(playbackServiceProvider.notifier)
-          .seek(Duration(milliseconds: resume));
-    }
     final now = DateTime.now().millisecondsSinceEpoch;
     final paused = prev?.isPlaying == true && !next.isPlaying;
+    // The DB lookups below are synchronous on the UI isolate and this
+    // listener fires on every playback-state tick. Probe at most once per
+    // 5 s per episode (writes were already capped at 5 s); a pause always
+    // probes so the playhead is persisted.
     if (!paused && now - lastWrite < 5000 && lastVideo == id) return;
     lastWrite = now;
     lastVideo = id;
-    final durationMs = next.duration.inMilliseconds > 0
-        ? next.duration.inMilliseconds
-        : row.durationMs;
-    db.savePodcastPosition(
-      videoId: id,
-      positionMs: next.position.inMilliseconds,
-      durationMs: durationMs,
-    );
+    try {
+      final db = ref.read(databaseProvider);
+      final row = db.podcastProgress(id);
+      if (row == null) return;
+      final resume = db.podcastResumeMs(id);
+      if (seekedFor != id &&
+          next.isPlaying &&
+          next.position < const Duration(seconds: 2) &&
+          resume > 8000) {
+        seekedFor = id;
+        ref
+            .read(playbackServiceProvider.notifier)
+            .seek(Duration(milliseconds: resume));
+      }
+      final durationMs = next.duration.inMilliseconds > 0
+          ? next.duration.inMilliseconds
+          : row.durationMs;
+      db.savePodcastPosition(
+        videoId: id,
+        positionMs: next.position.inMilliseconds,
+        durationMs: durationMs,
+      );
+    } catch (_) {
+      // A failed podcast-progress write must never break playback state
+      // updates.
+    }
   });
 });

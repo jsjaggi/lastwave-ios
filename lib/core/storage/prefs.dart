@@ -15,12 +15,6 @@ class Prefs {
     final preferences = await SharedPreferences.getInstance();
     // Remove keys for settings that are no longer part of the app.
     await preferences.remove('lw_wavy_seekbar');
-    // Remove retired crossfade and AutoMix settings from older installs.
-    await preferences.remove('lw_crossfade_enabled');
-    await preferences.remove('lw_crossfade_seconds');
-    await preferences.remove('lw_automix_enabled');
-    await preferences.remove('lw_automix_seconds');
-    await preferences.remove('lw_automix_spectral');
     return Prefs(preferences);
   }
 
@@ -127,6 +121,26 @@ class Prefs {
   Future<void> setStrictTrackMatching(bool v) =>
       _sp.setBool('lw_strict_track_matching', v);
 
+  bool get crossfadeEnabled => _sp.getBool('lw_crossfade_enabled') ?? false;
+  int get crossfadeSeconds {
+    final v = _sp.getInt('lw_crossfade_seconds') ?? 5;
+    return v.clamp(3, 12);
+  }
+
+  Future<void> setCrossfade(bool enabled, [int? seconds]) async {
+    await _sp.setBool('lw_crossfade_enabled', enabled);
+    if (enabled) {
+      await _sp.setBool('lw_automix_enabled', false);
+    }
+    if (seconds != null) {
+      await _sp.setInt('lw_crossfade_seconds', seconds.clamp(3, 12));
+    }
+  }
+
+  Future<void> setCrossfadeSeconds(int seconds) async {
+    await _sp.setInt('lw_crossfade_seconds', seconds.clamp(3, 12));
+  }
+
   bool get bitPerfect => _sp.getBool('lw_bit_perfect') ?? false;
   Future<void> setBitPerfect(bool v) => _sp.setBool('lw_bit_perfect', v);
 
@@ -166,6 +180,31 @@ class Prefs {
 
   Future<void> setHeadphoneProfile(String id) =>
       _sp.setString('lw_headphone_profile', id.trim());
+
+  // -- Timed AutoMix (not beat-matched). Mutually exclusive with crossfade.
+  bool get autoMixEnabled => _sp.getBool('lw_automix_enabled') ?? false;
+
+  int get autoMixSeconds {
+    // 12–18 s. Older builds allowed up to 30 s, which ate the end of
+    // short songs; stored values above 18 are read as 18.
+    final v = _sp.getInt('lw_automix_seconds') ?? 14;
+    return v.clamp(12, 18);
+  }
+
+  bool get autoMixSpectral => _sp.getBool('lw_automix_spectral') ?? true;
+
+  Future<void> setAutoMixEnabled(bool enabled) async {
+    await _sp.setBool('lw_automix_enabled', enabled);
+    if (enabled) {
+      await _sp.setBool('lw_crossfade_enabled', false);
+    }
+  }
+
+  Future<void> setAutoMixSeconds(int seconds) =>
+      _sp.setInt('lw_automix_seconds', seconds.clamp(12, 18));
+
+  Future<void> setAutoMixSpectral(bool enabled) =>
+      _sp.setBool('lw_automix_spectral', enabled);
 
   bool get downloadLyrics => _sp.getBool('lw_download_lyrics') ?? true;
   Future<void> setDownloadLyrics(bool v) =>
@@ -486,6 +525,29 @@ class Prefs {
       _sp.getString('lw_studio_clarity_preset') ?? 'reference';
   Future<void> setStudioClarityPreset(String v) =>
       _sp.setString('lw_studio_clarity_preset', v);
+
+  /// '10band' or 'parametric' editing surface for the equalizer.
+  String get equalizerMode => _sp.getString('lw_eq_mode') ?? '10band';
+  Future<void> setEqualizerMode(String v) => _sp.setString('lw_eq_mode', v);
+
+  /// JSON list of parametric peaking bands ({f,g,q,e} objects).
+  String get parametricBands => _sp.getString('lw_peq_bands') ?? '';
+  Future<void> setParametricBands(String v) =>
+      _sp.setString('lw_peq_bands', v);
+
+  String get parametricPreset => _sp.getString('lw_peq_preset') ?? 'Default';
+  Future<void> setParametricPreset(String v) =>
+      _sp.setString('lw_peq_preset', v);
+
+  /// Headroom-only parametric preamp floor (dB, <= 0).
+  double get parametricPreampDb => _sp.getDouble('lw_peq_preamp') ?? 0.0;
+  Future<void> setParametricPreampDb(double v) =>
+      _sp.setDouble('lw_peq_preamp', v);
+
+  /// Skip silence (mpv silenceremove stage; capability-probed at runtime).
+  bool get skipSilenceEnabled => _sp.getBool('lw_skip_silence') ?? false;
+  Future<void> setSkipSilenceEnabled(bool v) =>
+      _sp.setBool('lw_skip_silence', v);
 
   // -- App Updates ------------------------------------------------------------
   /// GitHub release version the user opted to suppress automatic startup popups for.

@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -25,21 +26,26 @@ class WaveEqualizerPanel extends ConsumerStatefulWidget {
 }
 
 class _WaveEqualizerPanelState extends ConsumerState<WaveEqualizerPanel> {
-  int _selectedTab = 0; // 0 = 10-Band EQ, 1 = Studio Master Clarity
+  // 0 = 10-Band EQ, 1 = Studio Master Clarity, 2 = Parametric
+  int _selectedTab = 0;
   late final ScrollController _eqScrollController;
   late final ScrollController _clarityScrollController;
+  late final ScrollController _peqScrollController;
 
   @override
   void initState() {
     super.initState();
     _eqScrollController = ScrollController();
     _clarityScrollController = ScrollController();
+    _peqScrollController = ScrollController();
+    _selectedTab = ref.read(equalizerProvider).isParametric ? 2 : 0;
   }
 
   @override
   void dispose() {
     _eqScrollController.dispose();
     _clarityScrollController.dispose();
+    _peqScrollController.dispose();
     super.dispose();
   }
 
@@ -74,16 +80,18 @@ class _WaveEqualizerPanelState extends ConsumerState<WaveEqualizerPanel> {
           // Header
           _buildHeader(context, dark, eq, notifier),
 
-          // Studio Clarity depends on optional FFmpeg filters that are not
-          // part of the supported iOS processing path. Keep the proven
-          // 10-band EQ as the focused mobile experience.
-          if (!Platform.isIOS) _buildTabSelector(context, dark, eq),
+          // Parametric mode is available everywhere; Studio Clarity depends
+          // on optional FFmpeg filters that are not part of the supported
+          // iOS processing path.
+          _buildTabSelector(context, dark, eq),
 
           // Content body
           Expanded(
-            child: Platform.isIOS || _selectedTab == 0
-                ? _build10BandView(context, dark, eq, notifier)
-                : _buildStudioClarityView(context, dark, eq, notifier),
+            child: eq.isParametric
+                ? _buildParametricView(context, dark, eq, notifier)
+                : (Platform.isIOS || _selectedTab == 0
+                    ? _build10BandView(context, dark, eq, notifier)
+                    : _buildStudioClarityView(context, dark, eq, notifier)),
           ),
         ],
       ),
@@ -99,7 +107,9 @@ class _WaveEqualizerPanelState extends ConsumerState<WaveEqualizerPanel> {
     String statusSubtitle;
     if (Platform.isIOS) {
       statusSubtitle = eq.enabled
-          ? '${eq.presetName} · 10-band mobile EQ'
+          ? (eq.isParametric
+              ? '${eq.parametricPresetName} · parametric EQ'
+              : '${eq.presetName} · 10-band mobile EQ')
           : 'Bypassed';
     } else if (!eq.isProcessingActive) {
       statusSubtitle = 'Bypassed (Bit-Perfect output)';
@@ -171,7 +181,9 @@ class _WaveEqualizerPanelState extends ConsumerState<WaveEqualizerPanel> {
                 size: 13,
                 color: waveTextSecondary(context),
               ),
-              onPressed: notifier.reset,
+              onPressed: eq.isParametric
+                  ? notifier.resetParametric
+                  : notifier.reset,
             ),
           ),
           if (widget.onClose != null) ...[
@@ -194,6 +206,16 @@ class _WaveEqualizerPanelState extends ConsumerState<WaveEqualizerPanel> {
     );
   }
 
+  void _selectTab(int tab) {
+    setState(() => _selectedTab = tab);
+    final notifier = ref.read(equalizerProvider.notifier);
+    notifier.setEqMode(
+      tab == 2
+          ? EqualizerState.modeParametric
+          : EqualizerState.mode10Band,
+    );
+  }
+
   Widget _buildTabSelector(BuildContext context, bool dark, EqualizerState eq) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
@@ -210,23 +232,36 @@ class _WaveEqualizerPanelState extends ConsumerState<WaveEqualizerPanel> {
             child: _TabButton(
               title: '10-Band EQ',
               icon: FluentIcons.equalizer,
-              selected: _selectedTab == 0,
+              selected: !eq.isParametric && _selectedTab == 0,
               badgeActive: eq.enabled,
               dark: dark,
-              onTap: () => setState(() => _selectedTab = 0),
+              onTap: () => _selectTab(0),
             ),
           ),
           const SizedBox(width: 8),
           Expanded(
             child: _TabButton(
-              title: 'Studio Clarity',
-              icon: FluentIcons.favorite_star_fill,
-              selected: _selectedTab == 1,
-              badgeActive: eq.studioClarityEnabled,
+              title: 'Parametric',
+              icon: FluentIcons.settings,
+              selected: eq.isParametric,
+              badgeActive: eq.enabled && eq.isParametric,
               dark: dark,
-              onTap: () => setState(() => _selectedTab = 1),
+              onTap: () => _selectTab(2),
             ),
           ),
+          if (!Platform.isIOS) ...[
+            const SizedBox(width: 8),
+            Expanded(
+              child: _TabButton(
+                title: 'Studio Clarity',
+                icon: FluentIcons.favorite_star_fill,
+                selected: !eq.isParametric && _selectedTab == 1,
+                badgeActive: eq.studioClarityEnabled,
+                dark: dark,
+                onTap: () => _selectTab(1),
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -980,6 +1015,409 @@ class _VerticalEqBand extends StatelessWidget {
       ),
     );
   }
+  // -- Parametric view -------------------------------------------------------
+
+  Widget _buildParametricView(
+    BuildContext context,
+    bool dark,
+    EqualizerState eq,
+    EqualizerNotifier notifier,
+  ) {
+    final canAdd = eq.parametricBands.length < peqMaxBands;
+    return Scrollbar(
+      controller: _peqScrollController,
+      interactive: true,
+      child: ListView(
+        controller: _peqScrollController,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        children: [
+          _buildPeqVisualizer(context, dark, eq),
+          const SizedBox(height: 12),
+          _buildPeqPresetSelector(context, dark, eq, notifier),
+          const SizedBox(height: 12),
+          _buildPeqPreampRow(context, dark, eq, notifier),
+          const SizedBox(height: 12),
+          for (int i = 0; i < eq.parametricBands.length; i++) ...[
+            _buildParametricBandCard(context, dark, eq, notifier, i),
+            const SizedBox(height: 8),
+          ],
+          _buildPeqAddBandCard(context, dark, canAdd, notifier),
+          const SizedBox(height: 12),
+          Text(
+            'Peaking bands on the bundled libmpv equalizer filter. Positive '
+            'boosts are pulled down to the preamp floor so the output never '
+            'clips.',
+            style: WaveType.meta.copyWith(
+              fontSize: 10.5,
+              color: waveTextSecondary(context),
+              height: 1.4,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  String _peqFreqLabel(int hz) {
+    if (hz >= 1000) {
+      final k = hz / 1000;
+      return k == k.roundToDouble()
+          ? '${k.toStringAsFixed(0)} kHz'
+          : '${k.toStringAsFixed(1)} kHz';
+    }
+    return '$hz Hz';
+  }
+
+  Widget _buildPeqVisualizer(
+    BuildContext context,
+    bool dark,
+    EqualizerState eq,
+  ) {
+    return Container(
+      height: 76,
+      decoration: BoxDecoration(
+        color: dark ? const Color(0xFF101010) : const Color(0xFFF0F0F0),
+        borderRadius: BorderRadius.circular(WaveRadius.menu),
+        border: Border.all(
+          color: waveDivider(context).withValues(alpha: dark ? 0.3 : 0.5),
+        ),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(WaveRadius.menu - 2),
+        child: CustomPaint(
+          painter: _PeqCurvePainter(
+            responseDb: peqResponseCurve(eq.parametricBands),
+            active: eq.enabled,
+            dark: dark,
+          ),
+          child: const SizedBox.expand(),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPeqPresetSelector(
+    BuildContext context,
+    bool dark,
+    EqualizerState eq,
+    EqualizerNotifier notifier,
+  ) {
+    return SizedBox(
+      height: 30,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        itemCount: ParametricEqPresets.all.length,
+        separatorBuilder: (_, _) => const SizedBox(width: 6),
+        itemBuilder: (context, index) {
+          final preset = ParametricEqPresets.all[index];
+          final isSelected =
+              eq.parametricPresetName.toLowerCase() == preset.name.toLowerCase();
+          return GestureDetector(
+            onTap: () => notifier.applyParametricPreset(preset),
+            child: AnimatedContainer(
+              duration:
+                  waveMotion(context, const Duration(milliseconds: 140)),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(15),
+                color: isSelected
+                    ? (dark
+                        ? Colors.white.withValues(alpha: 0.10)
+                        : Colors.white)
+                    : (dark
+                        ? Colors.white.withValues(alpha: 0.05)
+                        : Colors.black.withValues(alpha: 0.04)),
+                border: Border.all(
+                  color: isSelected
+                      ? WaveColors.defaultAccent.withValues(alpha: 0.6)
+                      : waveDivider(context)
+                          .withValues(alpha: dark ? 0.25 : 0.4),
+                ),
+              ),
+              child: Text(
+                preset.name,
+                style: WaveType.meta.copyWith(
+                  fontSize: 10.5,
+                  fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+                  color: isSelected
+                      ? waveTextPrimary(context)
+                      : waveTextSecondary(context),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildPeqPreampRow(
+    BuildContext context,
+    bool dark,
+    EqualizerState eq,
+    EqualizerNotifier notifier,
+  ) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(WaveRadius.menu),
+        color: dark ? waveSurfaceRaised(context) : waveSurfaceOverlay(context),
+        border: Border.all(
+          color: waveDivider(context).withValues(alpha: dark ? 0.3 : 0.5),
+        ),
+      ),
+      child: Row(
+        children: [
+          SizedBox(
+            width: 62,
+            child: Text(
+              'Preamp',
+              style: WaveType.meta.copyWith(
+                fontSize: 10.5,
+                color: waveTextSecondary(context),
+              ),
+            ),
+          ),
+          Expanded(
+            child: Slider(
+              value: (eq.parametricPreampDb / peqMinPreampDb)
+                  .clamp(0.0, 1.0),
+              divisions: 12,
+              onChanged: (p) =>
+                  notifier.setParametricPreamp(p * peqMinPreampDb),
+            ),
+          ),
+          SizedBox(
+            width: 58,
+            child: Text(
+              '${eq.parametricPreampDb.toStringAsFixed(1)} dB',
+              textAlign: TextAlign.end,
+              style: WaveType.meta.copyWith(
+                fontSize: 10.5,
+                color: waveTextSecondary(context),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildParametricBandCard(
+    BuildContext context,
+    bool dark,
+    EqualizerState eq,
+    EqualizerNotifier notifier,
+    int index,
+  ) {
+    final band = eq.parametricBands[index];
+    final active = eq.enabled && band.enabled;
+    final freqPos = (math.log(band.freqHz / peqMinFreqHz) /
+            math.log(peqMaxFreqHz / peqMinFreqHz))
+        .clamp(0.0, 1.0);
+    final qPos =
+        (math.log(band.q / peqMinQ) / math.log(peqMaxQ / peqMinQ))
+            .clamp(0.0, 1.0);
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(WaveRadius.menu),
+        color: dark ? waveSurfaceRaised(context) : waveSurfaceOverlay(context),
+        border: Border.all(
+          color: waveDivider(context).withValues(alpha: dark ? 0.3 : 0.5),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              GestureDetector(
+                onTap: () => notifier.updateParametricBand(
+                  index,
+                  enabled: !band.enabled,
+                ),
+                child: Container(
+                  width: 14,
+                  height: 14,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: active
+                          ? WaveColors.defaultAccent
+                          : waveTextSecondary(context).withValues(alpha: 0.5),
+                      width: 2,
+                    ),
+                    color: active
+                        ? WaveColors.defaultAccent
+                        : Colors.transparent,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Text(
+                _peqFreqLabel(band.freqHz),
+                style: WaveType.body.copyWith(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  color: active
+                      ? waveTextPrimary(context)
+                      : waveTextSecondary(context),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                'Q ${band.q.toStringAsFixed(2)}',
+                style: WaveType.meta.copyWith(
+                  fontSize: 10.5,
+                  color: waveTextSecondary(context),
+                ),
+              ),
+              const Spacer(),
+              Text(
+                '${band.gainDb >= 0 ? '+' : ''}'
+                '${band.gainDb.toStringAsFixed(1)} dB',
+                style: WaveType.meta.copyWith(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w600,
+                  color: active && band.gainDb.abs() >= 0.05
+                      ? WaveColors.defaultAccent
+                      : waveTextSecondary(context),
+                ),
+              ),
+              const SizedBox(width: 4),
+              IconButton(
+                icon: Icon(
+                  FluentIcons.delete,
+                  size: 12,
+                  color: waveTextSecondary(context),
+                ),
+                onPressed: () => notifier.removeParametricBand(index),
+              ),
+            ],
+          ),
+          const SizedBox(height: 2),
+          _peqSliderRow(
+            context,
+            'Frequency',
+            freqPos,
+            100,
+            (p) => notifier.updateParametricBand(
+              index,
+              freqHz: (peqMinFreqHz *
+                      math.pow(peqMaxFreqHz / peqMinFreqHz, p))
+                  .round(),
+            ),
+          ),
+          Row(
+            children: [
+              Expanded(
+                child: _peqSliderRow(
+                  context,
+                  'Gain',
+                  (band.gainDb + peqMaxGainDb) / (2 * peqMaxGainDb),
+                  48,
+                  (p) => notifier.updateParametricBand(
+                    index,
+                    gainDb: p * 2 * peqMaxGainDb - peqMaxGainDb,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: _peqSliderRow(
+                  context,
+                  'Q',
+                  qPos,
+                  90,
+                  (p) => notifier.updateParametricBand(
+                    index,
+                    q: peqMinQ * math.pow(peqMaxQ / peqMinQ, p),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _peqSliderRow(
+    BuildContext context,
+    String label,
+    double value,
+    int divisions,
+    ValueChanged<double> onChanged,
+  ) {
+    return Row(
+      children: [
+        SizedBox(
+          width: 62,
+          child: Text(
+            label,
+            style: WaveType.meta.copyWith(
+              fontSize: 10.5,
+              color: waveTextSecondary(context),
+            ),
+          ),
+        ),
+        Expanded(
+          child: Slider(
+            value: value.clamp(0.0, 1.0),
+            divisions: divisions,
+            onChanged: onChanged,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildPeqAddBandCard(
+    BuildContext context,
+    bool dark,
+    bool canAdd,
+    EqualizerNotifier notifier,
+  ) {
+    return GestureDetector(
+      onTap: canAdd ? notifier.addParametricBand : null,
+      child: Container(
+        height: 40,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(WaveRadius.menu),
+          color: dark
+              ? Colors.white.withValues(alpha: 0.03)
+              : Colors.black.withValues(alpha: 0.02),
+          border: Border.all(
+            color: waveDivider(context).withValues(alpha: dark ? 0.25 : 0.4),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              FluentIcons.add,
+              size: 12,
+              color: waveTextSecondary(context).withValues(
+                alpha: canAdd ? 1.0 : 0.4,
+              ),
+            ),
+            const SizedBox(width: 6),
+            Text(
+              canAdd ? 'Add band' : 'Band limit reached ($peqMaxBands)',
+              style: WaveType.meta.copyWith(
+                fontSize: 11,
+                color: waveTextSecondary(context),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 class _TabButton extends StatelessWidget {
@@ -1190,5 +1628,80 @@ class _EqCurvePainter extends CustomPainter {
     return oldDelegate.active != active ||
         oldDelegate.dark != dark ||
         oldDelegate.gainsDb != gainsDb;
+  }
+}
+
+/// Custom painter for the combined parametric peaking response
+/// (log-spaced 20 Hz - 20 kHz points from [peqResponseCurve]).
+class _PeqCurvePainter extends CustomPainter {
+  final List<double> responseDb;
+  final bool active;
+  final bool dark;
+
+  _PeqCurvePainter({
+    required this.responseDb,
+    required this.active,
+    required this.dark,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+    final zeroY = h / 2;
+
+    final gridPaint = Paint()
+      ..color = (dark ? Colors.white : Colors.black).withValues(alpha: 0.08)
+      ..strokeWidth = 1.0;
+    canvas.drawLine(Offset(0, zeroY), Offset(w, zeroY), gridPaint);
+
+    if (responseDb.isEmpty) return;
+
+    // ±peqMaxGainDb maps to the full drawable height.
+    final points = <Offset>[];
+    for (int i = 0; i < responseDb.length; i++) {
+      final x = (i / (responseDb.length - 1)) * w;
+      final norm = (responseDb[i] / peqMaxGainDb).clamp(-1.0, 1.0);
+      final y = zeroY - (norm * (h * 0.42));
+      points.add(Offset(x, y));
+    }
+
+    final path = Path();
+    path.moveTo(points.first.dx, points.first.dy);
+    for (int i = 0; i < points.length - 1; i++) {
+      final p0 = points[i];
+      final p1 = points[i + 1];
+      final cx = (p0.dx + p1.dx) / 2;
+      path.cubicTo(cx, p0.dy, cx, p1.dy, p1.dx, p1.dy);
+    }
+
+    final fillPath = Path.from(path)
+      ..lineTo(w, zeroY)
+      ..lineTo(0, zeroY)
+      ..close();
+
+    final accentColor = active
+        ? const Color(0xFFE5B760)
+        : (dark
+            ? Colors.white.withValues(alpha: 0.54)
+            : Colors.black.withValues(alpha: 0.38));
+
+    final fillPaint = Paint()
+      ..color = accentColor.withValues(alpha: active ? 0.14 : 0.04);
+    canvas.drawPath(fillPath, fillPaint);
+
+    final linePaint = Paint()
+      ..color = accentColor.withValues(alpha: active ? 0.95 : 0.45)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.0
+      ..strokeCap = StrokeCap.round;
+    canvas.drawPath(path, linePaint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _PeqCurvePainter oldDelegate) {
+    return oldDelegate.active != active ||
+        oldDelegate.dark != dark ||
+        oldDelegate.responseDb != responseDb;
   }
 }

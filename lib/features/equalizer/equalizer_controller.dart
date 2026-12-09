@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -29,6 +30,15 @@ class EqualizerNotifier extends StateNotifier<EqualizerState> {
     final presetName = _prefs.equalizerPreset;
     final studioClarityEnabled = _prefs.studioClarityEnabled;
     final clarityPresetKey = _prefs.studioClarityPreset;
+    final mode = _prefs.equalizerMode == EqualizerState.modeParametric
+        ? EqualizerState.modeParametric
+        : EqualizerState.mode10Band;
+    final parametricBands =
+        parseParametricBands(_prefs.parametricBands) ?? const [];
+    var parametricPresetName = _prefs.parametricPreset;
+    if (ParametricEqPresets.byName(parametricPresetName) == null) {
+      parametricPresetName = ParametricEqPresets.customName;
+    }
 
     List<double> gains = EqualizerPresets.flat.gainsDb;
     final storedGainsRaw = _prefs.equalizerGains;
@@ -54,6 +64,13 @@ class EqualizerNotifier extends StateNotifier<EqualizerState> {
       gainsDb: gains,
       studioClarityEnabled: studioClarityEnabled,
       clarityPresetKey: clarityPresetKey,
+      mode: mode,
+      parametricBands: parametricBands,
+      parametricPresetName: parametricPresetName,
+      parametricPreampDb: _prefs.parametricPreampDb.clamp(
+        peqMinPreampDb,
+        0.0,
+      ),
     );
 
     _applyToPlayer();
@@ -134,6 +151,108 @@ class EqualizerNotifier extends StateNotifier<EqualizerState> {
     await applyPreset(EqualizerPresets.flat);
   }
 
+  // -- Parametric EQ ---------------------------------------------------------
+
+  Future<void> setEqMode(String mode) async {
+    final next = mode == EqualizerState.modeParametric
+        ? EqualizerState.modeParametric
+        : EqualizerState.mode10Band;
+    state = state.copyWith(mode: next);
+    await _prefs.setEqualizerMode(next);
+    await _applyToPlayer();
+  }
+
+  Future<void> setParametricPreamp(double db) async {
+    final clamped = db.clamp(peqMinPreampDb, 0.0);
+    state = state.copyWith(
+      parametricPreampDb: double.parse(clamped.toStringAsFixed(1)),
+    );
+    await _prefs.setParametricPreampDb(state.parametricPreampDb);
+    await _applyToPlayer();
+  }
+
+  Future<void> updateParametricBand(
+    int index, {
+    int? freqHz,
+    double? gainDb,
+    double? q,
+    bool? enabled,
+  }) async {
+    if (index < 0 || index >= state.parametricBands.length) return;
+    final band = state.parametricBands[index].copyWith(
+      freqHz: freqHz == null
+          ? null
+          : freqHz.clamp(peqMinFreqHz, peqMaxFreqHz).round(),
+      gainDb: gainDb?.clamp(-peqMaxGainDb, peqMaxGainDb),
+      q: q?.clamp(peqMinQ, peqMaxQ),
+      enabled: enabled,
+    );
+    final next = List<ParametricBand>.from(state.parametricBands);
+    next[index] = band;
+    await _storeParametricBands(
+      next,
+      presetName: ParametricEqPresets.customName,
+    );
+  }
+
+  Future<void> addParametricBand() async {
+    if (state.parametricBands.length >= peqMaxBands) return;
+    // Place a new band at 1 kHz with 0 dB gain so it is audible only after
+    // the user shapes it; default Q matches the Android PEQ default.
+    final next = List<ParametricBand>.from(state.parametricBands)
+      ..add(const ParametricBand(
+        freqHz: 1000,
+        gainDb: 0.0,
+        q: peqDefaultQ,
+      ));
+    await _storeParametricBands(
+      next,
+      presetName: ParametricEqPresets.customName,
+    );
+  }
+
+  Future<void> removeParametricBand(int index) async {
+    if (index < 0 || index >= state.parametricBands.length) return;
+    final next = List<ParametricBand>.from(state.parametricBands)
+      ..removeAt(index);
+    await _storeParametricBands(next);
+  }
+
+  Future<void> applyParametricPreset(ParametricEqPreset preset) async {
+    await _storeParametricBands(
+      List.of(preset.bands),
+      presetName: preset.name,
+      enable: true,
+    );
+  }
+
+  Future<void> resetParametric() async {
+    await applyParametricPreset(ParametricEqPresets.flat);
+  }
+
+  Future<void> _storeParametricBands(
+    List<ParametricBand> bands, {
+    String? presetName,
+    bool enable = false,
+  }) async {
+    state = state.copyWith(
+      enabled: enable ? true : state.enabled,
+      parametricBands: bands,
+      parametricPresetName:
+          presetName ?? state.parametricPresetName,
+    );
+    await _prefs.setParametricBands(
+      jsonEncode(bands.map((b) => b.toJson()).toList()),
+    );
+    if (presetName != null) {
+      await _prefs.setParametricPreset(presetName);
+    }
+    if (enable) {
+      await _prefs.setEqualizerEnabled(true);
+    }
+    await _applyToPlayer();
+  }
+
   Future<void> _applyToPlayer() async {
     final af = _formatMpvFilter(state);
     try {
@@ -147,6 +266,11 @@ class EqualizerNotifier extends StateNotifier<EqualizerState> {
   }
 
   static String _formatMpvFilter(EqualizerState s) {
+    if (s.isParametric) {
+      if (!s.enabled) return '';
+      return _formatParametric(s);
+    }
+
     // iOS uses the lightweight 10-band portion of libmpv's lavfi chain.
     // The optional Studio Clarity crystalizer and limiter are intentionally
     // excluded from the mobile graph: some bundled FFmpeg builds do not ship
@@ -191,5 +315,37 @@ class EqualizerNotifier extends StateNotifier<EqualizerState> {
     }
     filters.add('alimiter=limit=0.98:level=0');
     return 'format=floatp,lavfi=[${filters.join(",")}]';
+  }
+
+  /// Parametric peaking graph. The bundled iOS libmpv only ships the
+  /// `equalizer` lavfi filter, so bands are `t=q` peaking curves with
+  /// variable frequency and Q; shelves and passes would reject the graph.
+  ///
+  /// Headroom mirrors the 10-band path (uniform shift of maxBoost) with the
+  /// user preamp floor added on top: the loudest band lands at
+  /// [EqualizerState.parametricPreampDb] (<= 0 dB), so positive boosts can
+  /// never clip and no limiter filter is needed.
+  static String _formatParametric(EqualizerState s) {
+    final active = s.parametricBands
+        .where((b) => b.enabled && b.gainDb.abs() >= 0.05)
+        .toList();
+    if (active.isEmpty) return '';
+
+    var maxBoost = 0.0;
+    for (final b in active) {
+      if (b.gainDb > maxBoost) maxBoost = b.gainDb;
+    }
+    final shift = (maxBoost - s.parametricPreampDb)
+        .clamp(0.0, maxBoost - peqMinPreampDb);
+
+    final filters = <String>[];
+    for (final b in active) {
+      final gain = b.gainDb - shift;
+      if (gain.abs() < 0.05) continue;
+      filters.add(b.toMpvFilter(gain));
+    }
+    if (filters.isEmpty) return '';
+    // PlaybackService merges this into its libmpv audio-filter graph.
+    return 'lavfi=[${filters.join(",")}]';
   }
 }

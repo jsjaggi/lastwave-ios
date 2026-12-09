@@ -764,9 +764,32 @@ class _Audio extends ConsumerWidget {
         ),
         const SizedBox(height: 8),
         _Group(
+          id: 'audio.silence',
+          title: 'Skip silence',
+          subtitle:
+              'Trim long silences between song sections. Probed against the '
+              'bundled codec build at startup; stays off when unsupported.',
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: ToggleSwitch(
+              checked: prefs.skipSilenceEnabled,
+              onChanged: (on) async {
+                await onUpdate((p) => p.setSkipSilenceEnabled(on));
+                await ref
+                    .read(playbackServiceProvider.notifier)
+                    .applyAudioPrefs();
+              },
+            ),
+          ),
+        ),
+        const SizedBox(height: 8),
+        _TimedMixSettings(onUpdate: onUpdate),
+        const SizedBox(height: 8),
+        _Group(
           id: 'audio.equalizer',
           title: 'Equalizer & Sound FX',
-          subtitle: '10-band ISO curves with acoustic & stage compensation',
+          subtitle:
+              '10-band and parametric curves with acoustic & stage compensation',
           child: const SizedBox(
             height: 560,
             child: WaveEqualizerPanel(embedded: true),
@@ -2890,22 +2913,31 @@ class _General extends ConsumerWidget {
   }
 }
 
-class _Playback extends ConsumerWidget {
+class _Playback extends ConsumerStatefulWidget {
   final Future<void> Function(Future<void> Function(Prefs)) onUpdate;
   const _Playback({required this.onUpdate});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_Playback> createState() => _PlaybackState();
+}
+
+class _PlaybackState extends ConsumerState<_Playback> {
+  double? _dragSeconds;
+
+  @override
+  Widget build(BuildContext context) {
     final prefs = ref.watch(prefsProvider);
+    final currentSeconds = _dragSeconds ?? prefs.crossfadeSeconds.toDouble();
+
     return _Group(
       id: 'playback.main',
       title: 'Playback',
-      subtitle: 'Gapless and playback behaviour',
+      subtitle: 'Gapless, crossfade and output behaviour',
       child: Column(
         children: [
           _SwitchRow(
             value: prefs.autoplaySimilar,
-            onChanged: (v) => onUpdate((p) => p.setAutoplaySimilar(v)),
+            onChanged: (v) => widget.onUpdate((p) => p.setAutoplaySimilar(v)),
             title: 'Autoplay similar',
             subtitle: 'Keep playing related tracks after a queue ends',
           ),
@@ -2913,11 +2945,91 @@ class _Playback extends ConsumerWidget {
           _SwitchRow(
             value: prefs.strictTrackMatching,
             onChanged: (v) =>
-                onUpdate((p) => p.setStrictTrackMatching(v)),
+                widget.onUpdate((p) => p.setStrictTrackMatching(v)),
             title: 'Strict Track Matching',
             subtitle: 'Require a reliable title, artist and duration match. '
                 'Never silently substitute another recording.',
           ),
+          const SizedBox(height: 8),
+          _SwitchRow(
+            value: prefs.crossfadeEnabled,
+            onChanged: (v) async {
+              await widget.onUpdate((p) => p.setCrossfade(v));
+              await ref
+                  .read(playbackServiceProvider.notifier)
+                  .applyAudioPrefs();
+              ref.read(audioOutputProvider.notifier).refreshPath();
+            },
+            title: 'Crossfade',
+            subtitle: prefs.autoMixEnabled
+                ? 'Off while timed AutoMix is on'
+                : prefs.crossfadeEnabled
+                    ? '${prefs.crossfadeSeconds}s crossfade duration'
+                    : 'Gapless direct transition (crossfade disabled)',
+          ),
+          if (prefs.crossfadeEnabled) ...[
+            const SizedBox(height: 6),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Text(
+                        'Crossfade duration',
+                        style: WaveType.trackTitle,
+                      ),
+                      const Spacer(),
+                      Text(
+                        '${currentSeconds.round()}s',
+                        style: WaveType.meta.copyWith(
+                          color: waveAccent(context),
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Slider(
+                    value: currentSeconds.clamp(3.0, 12.0),
+                    min: 3.0,
+                    max: 12.0,
+                    onChanged: (v) =>
+                        setState(() => _dragSeconds = v.roundToDouble()),
+                    onChangeEnd: (v) async {
+                      setState(() => _dragSeconds = null);
+                      final secs = v.round().clamp(3, 12);
+                      await widget.onUpdate((p) => p.setCrossfadeSeconds(secs));
+                    },
+                  ),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        '3s (Short)',
+                        style: WaveType.meta.copyWith(
+                          color: waveTextSecondary(context),
+                        ),
+                      ),
+                      Text(
+                        '7s (Standard)',
+                        style: WaveType.meta.copyWith(
+                          color: waveTextSecondary(context),
+                        ),
+                      ),
+                      Text(
+                        '12s (Long)',
+                        style: WaveType.meta.copyWith(
+                          color: waveTextSecondary(context),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -3172,6 +3284,101 @@ decoration: waveInputDecoration(),
             'to their API key. Reconnect afterwards.',
             style: WaveType.meta.copyWith(color: waveTextTertiary(context)),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TimedMixSettings extends ConsumerStatefulWidget {
+  final Future<void> Function(Future<void> Function(Prefs)) onUpdate;
+  const _TimedMixSettings({required this.onUpdate});
+
+  @override
+  ConsumerState<_TimedMixSettings> createState() => _TimedMixSettingsState();
+}
+
+class _TimedMixSettingsState extends ConsumerState<_TimedMixSettings> {
+  double? _dragSeconds;
+
+  @override
+  Widget build(BuildContext context) {
+    final prefs = ref.watch(prefsProvider);
+    final seconds = _dragSeconds ?? prefs.autoMixSeconds.toDouble();
+    return _Group(
+      id: 'audio.automix',
+      title: 'AutoMix',
+      subtitle: prefs.autoMixEnabled
+          ? 'Timed dual-deck overlap, not beat-matched. Turns crossfade off.'
+          : 'Off. A timed mix between tracks, not a beat or key match.',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _SwitchRow(
+            value: prefs.autoMixEnabled,
+            onChanged: (v) async {
+              await widget.onUpdate((p) => p.setAutoMixEnabled(v));
+              await ref
+                  .read(playbackServiceProvider.notifier)
+                  .applyAudioPrefs();
+            },
+            title: 'Timed mix',
+            subtitle: prefs.autoMixEnabled
+                ? 'Up to ${prefs.autoMixSeconds}s, beat-matched on the downbeat when tempos are close. Skips silent intros and outros; album tracks stay gapless.'
+                : 'Gapless until you turn this on',
+          ),
+          if (prefs.autoMixEnabled) ...[
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                const Text('Transition length', style: WaveType.trackTitle),
+                const Spacer(),
+                Text(
+                  '${seconds.round()}s',
+                  style: WaveType.meta.copyWith(
+                    color: waveAccent(context),
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+            Slider(
+              value: seconds.clamp(12.0, 18.0),
+              min: 12,
+              max: 18,
+              onChanged: (v) =>
+                  setState(() => _dragSeconds = v.roundToDouble()),
+              onChangeEnd: (v) async {
+                setState(() => _dragSeconds = null);
+                await widget.onUpdate(
+                    (p) => p.setAutoMixSeconds(v.round().clamp(12, 18)));
+              },
+            ),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text('12s',
+                    style: WaveType.meta
+                        .copyWith(color: waveTextSecondary(context))),
+                Text('18s',
+                    style: WaveType.meta
+                        .copyWith(color: waveTextSecondary(context))),
+              ],
+            ),
+            const SizedBox(height: 8),
+            _SwitchRow(
+              value: prefs.autoMixSpectral,
+              onChanged: (v) async {
+                await widget.onUpdate((p) => p.setAutoMixSpectral(v));
+                await ref
+                    .read(playbackServiceProvider.notifier)
+                    .applyAudioPrefs();
+              },
+              title: 'Filter sweep',
+              subtitle:
+                  'Low-pass on the way out and high-pass on the way in. Turns itself off (volume blend only) if the audio engine lacks the filters.',
+            ),
+          ],
         ],
       ),
     );

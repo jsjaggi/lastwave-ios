@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart' hide RepeatMode;
@@ -14,6 +15,11 @@ import '../audio_output/wasapi_engine.dart';
 import '../equalizer/headphone_profiles.dart';
 import 'audio_graph.dart';
 import 'loudness.dart';
+import 'timed_mix.dart';
+import 'mix_planner.dart';
+import '../automix/automix_analyzer.dart';
+import '../automix/beat_mix_planner.dart';
+import '../automix/mix_guard.dart';
 import '../downloads/download_manager.dart';
 import '../addons/addon_api.dart';
 import '../innertube/innertube_api.dart';
@@ -169,16 +175,24 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
   // Set when mpv rejected the EQ / headphone graph (missing FFmpeg filter):
   // processing stays off for the rest of the session.
   bool _processingDisabled = false;
-  bool _filterErrorLogged = false;
   String _hpFilter = '';
   String _currentAudioFilter = '';
+  // Skip silence (silenceremove) support, probed once per session on a
+  // throwaway player. null = not probed yet; the graph stays excluded until
+  // the probe passes so an unsupported filter can never reach a live deck.
+  bool? _skipSilenceSupported;
+  String _currentAudioDevice = 'auto';
   /// Album ReplayGain (dB, before the -14 LUFS preamp) shared by the
   /// current album when libmpv reports the same tag twice. NaN means
   /// the tags disagreed, so untagged siblings use the fixed fallback.
   final Map<String, double> _albumReplayGainDb = {};
+  bool _mixSweepBusy = false;
+  bool _mixSweepFailed = false;
+  DateTime _lastMixSweep = DateTime.fromMillisecondsSinceEpoch(0);
 
-  /// Fired when EQ, loudness, speed, or pitch changes so WASAPI
-  /// exclusive can drop out. Null until the output controller attaches.
+  /// Fired when EQ, loudness, speed, pitch, or the mix mode changes so
+  /// WASAPI exclusive can drop out. Null until the output controller
+  /// attaches.
   void Function()? onProcessingChanged;
 
   void _notifyProcessing() {
@@ -191,6 +205,8 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
 
   /// True while bit-perfect / WASAPI exclusive must stay off.
   bool get processingBlocksExclusive {
+    if (_prefs.crossfadeEnabled || _prefs.autoMixEnabled) return true;
+    if (_prefs.skipSilenceEnabled) return true;
     if (_prefs.loudnessMode != 'off') return true;
     if (_headphoneActive) return true;
     if (_prefs.equalizerEnabled || _prefs.studioClarityEnabled) return true;
@@ -199,8 +215,167 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
     return false;
   }
 
+  bool get _timedMixEnabled => _prefs.autoMixEnabled;
+
   bool get _preferSmallestYoutube =>
       _prefs.losslessQuality == AudioQualityTiers.dataSaver;
+
+  bool get _overlapEnabled =>
+      (_timedMixEnabled || _prefs.crossfadeEnabled) &&
+      _mixFaults.overlapAllowed;
+
+  Duration _overlapLength() {
+    if (_timedMixEnabled) {
+      return Duration(seconds: _prefs.autoMixSeconds.clamp(12, 18));
+    }
+    return Duration(seconds: _prefs.crossfadeSeconds.clamp(3, 12));
+  }
+
+  /// AutoMix plan for the current track into [next]. Crossfade mode keeps
+  /// its fixed, user-chosen blend.
+  MixPlan _planFor(PlayableTrack next) {
+    final requested = _overlapLength();
+    if (!_timedMixEnabled) {
+      return MixPlan(style: MixStyle.blend, overlap: requested);
+    }
+    final cur = state.current;
+    final sb = _standbyPlayer;
+    final incomingDur =
+        (_standbyTrack?.queueKey == next.queueKey && sb != null)
+            ? sb.state.duration
+            : Duration.zero;
+    final inDur = incomingDur > Duration.zero ? incomingDur : next.duration;
+    final key = '${cur?.queueKey}>${next.queueKey}|${state.duration.inSeconds}'
+        '|${inDur.inSeconds}|${requested.inSeconds}|$_sweepSupported'
+        '|${_prefs.autoMixSpectral}';
+    final cached = _mixPlan;
+    if (cached != null && key == _mixPlanKey) return cached;
+    final plan = MixPlanner.plan(
+      outgoing: MixTrackInfo(
+        title: cur?.title ?? '',
+        artist: cur?.artist ?? '',
+        album: cur?.album ?? '',
+        duration: state.duration,
+      ),
+      incoming: MixTrackInfo(
+        title: next.title,
+        artist: next.artist,
+        album: next.album,
+        duration: inDur,
+      ),
+      requested: requested,
+      // Unknown counts as available: the probe on the standby deck (and
+      // the error guard during the mix) settle it before it can hurt.
+      sweepAvailable: _sweepSupported != false,
+      sweepWanted: _prefs.autoMixSpectral,
+    );
+    if (_mixPlanKey.split('|').first != key.split('|').first) {
+      _crumb('automix plan ${cur?.queueKey} -> ${next.queueKey} '
+          'style=${plan.style.name} overlap=${plan.overlap.inSeconds}s '
+          'reason=${plan.reason}');
+    }
+    _mixPlan = plan;
+    _mixPlanKey = key;
+    return plan;
+  }
+
+  /// Overlap for the pair that is about to mix (falls back to the user
+  /// setting when there is no next track).
+  Duration _currentOverlap() {
+    final ni = _nextIndex();
+    if (ni == null || !_queueIndexValid(ni)) return _overlapLength();
+    final plan = _planFor(state.queue[ni]);
+    return plan.mixes ? plan.overlap : Duration.zero;
+  }
+
+  // -- Dual-engine Crossfade & Standby state -------------------------------
+  Player? _standbyPlayer;
+  bool _standbyArmed = false;
+
+  /// True only once the standby deck has the next track fully opened and
+  /// prepared. The overlap never starts before this: starting it on a deck
+  /// that is still loading is what made AutoMix degrade into a hard cut
+  /// followed by the new track starting over.
+  bool _standbyReady = false;
+
+  /// Track whose overlap was abandoned (deck not ready in time), so it is
+  /// not re-armed every tick — that track falls back to a gapless change.
+  String _mixGaveUpFor = '';
+
+  /// How long before the overlap window the standby deck is loaded.
+  static const Duration _armLead = Duration(seconds: 14);
+  PlayableTrack? _standbyTrack;
+  ResolvedStream? _standbyStream;
+  int _standbyIndex = -1;
+  bool _crossfading = false;
+  DateTime? _crossfadeStartTime;
+  Duration? _crossfadeDuration;
+  Timer? _crossfadeTimer;
+  double _crossfadeTargetVolume = 1.0;
+  String _crossfadeResolvedKey = '';
+  // Short release trace after a deck handoff; helps distinguish a native
+  // playback stall from stale events emitted by the retired player.
+  String _handoffWatchKey = '';
+  DateTime? _handoffWatchUntil;
+  int _handoffLastLoggedSecond = -1;
+  DateTime _lastCrossfadeResolveAttempt =
+      DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// Whether this libmpv build can run the AutoMix low/high-pass sweep.
+  /// Null until probed on the standby deck. Some builds ship without the
+  /// `lowpass`/`highpass` lavfi filters; the sweep then fails on every
+  /// write and must fall back to a pure volume blend.
+  bool? _sweepSupported;
+  bool _filterErrorLogged = false;
+
+  /// AutoMix plan for the current -> next pair (cached per pair).
+  MixPlan? _mixPlan;
+  String _mixPlanKey = '';
+
+  // -- Beat-aware AutoMix -------------------------------------------------
+  /// Hidden decode deck + analysis cache (tempo, beats, audible bounds).
+  late final AutomixAnalyzer _analyzer = AutomixAnalyzer(
+      serialize: _serializedMpv, log: _crumb, wanted: _analysisWanted);
+
+  /// Only the playing track's tail and the next track's head are worth
+  /// decoding; anything else in the queue is stale (the listener skipped).
+  bool _analysisWanted(String key) {
+    final cur = state.current;
+    final cs = state.stream;
+    if (cur != null && cs != null && key == _tailKey(cur, cs, state.duration)) {
+      return true;
+    }
+    final ni = _nextIndex();
+    if (ni == null || !_queueIndexValid(ni)) return false;
+    final next = state.queue[ni];
+    final ns = _nextStreamFor(next);
+    return ns != null && key == _headKey(next, ns);
+  }
+  BeatMixPlan? _beatPlan;
+  String _beatPlanKey = '';
+
+  /// Plan the standby deck was armed for (null = plain timed overlap).
+  BeatMixPlan? _armedBeatPlan;
+  Timer? _rateRampTimer;
+  BeatLock? _beatLock;
+
+  /// Session fault counter: steps down to plain fades, then to gapless,
+  /// if the mixer keeps needing repairs on this machine.
+  final MixFaultBudget _mixFaults = MixFaultBudget();
+  Timer? _mixWatchdog;
+  DateTime? _mixStartedAt;
+
+  /// The DAC's own volume is in charge (mpv stays at 100).
+  bool _hardwareVolume = false;
+
+  /// Repairs seen on the previous watchdog pass. A repair is applied only
+  /// when it shows up twice in a row, so an in-flight change (a speed tap,
+  /// a volume drag) is never "fixed" and never counted as a fault.
+  Set<MixRepair> _pendingRepairs = {};
+  DateTime _beatMixWallStart = DateTime.fromMillisecondsSinceEpoch(0);
+  String _nextStreamMemoKey = '';
+  ResolvedStream? _nextStreamMemo;
+  DateTime _nextStreamMemoAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   /// Where an error-retry of the same track should resume, so a
   /// transient stream failure does not restart the song from 0:00.
@@ -329,6 +504,16 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
       await (p.platform as dynamic).setProperty('ao', ao);
     } catch (_) {}
   }
+
+  /// Mixer state for tests: faults so far, both decks' mpv volume.
+  @visibleForTesting
+  ({int faults, double primaryVolume, double? standbyVolume, bool mixing})
+      get debugMixState => (
+            faults: _mixFaults.faults,
+            primaryVolume: _player?.state.volume ?? -1,
+            standbyVolume: _standbyPlayer?.state.volume,
+            mixing: _crossfading,
+          );
 
   Future<void> _initializeIosAudioBridge() async {
     if (!Platform.isIOS || _iosAudioBridgeInitialized) return;
@@ -463,8 +648,18 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
     } catch (_) {}
     final p = _player!;
     _bindPlayerStreams(p);
+    _startMixWatchdog();
     await restoreSession();
     _rebuildProcessingFilter();
+    if (_prefs.skipSilenceEnabled && _skipSilenceSupported == null) {
+      // Settle the capability probe off the first-frame path; the graph
+      // joins the chain when the probe completes (usually before the
+      // first tap).
+      unawaited(_ensureSkipSilenceProbed().then((_) {
+        _rebuildProcessingFilter();
+        return _applyRateAndPitch();
+      }));
+    }
     if (!exclusiveApplied) {
       await _applyLoudness(album: state.current?.album ?? '');
       await _applyRateAndPitch();
@@ -476,6 +671,10 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
       p.stream.playing.listen((v) {
         runGuarded('player.playing', () {
           if (!identical(_player, p)) return;
+          if (_handoffWatchKey == state.current?.queueKey) {
+            _crumb('automix handoff playing key=$_handoffWatchKey '
+                'value=$v player=${identityHashCode(p)}');
+          }
           state = state.copyWith(isPlaying: v);
           _onPlayingChanged(v);
           unawaited(_syncIosNowPlaying(force: true));
@@ -507,10 +706,26 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
             return;
           }
           _lastPositionEmit = now;
+          final watchUntil = _handoffWatchUntil;
+          if (_handoffWatchKey == state.current?.queueKey &&
+              watchUntil != null &&
+              now.isBefore(watchUntil) &&
+              v.inSeconds != _handoffLastLoggedSecond) {
+            _handoffLastLoggedSecond = v.inSeconds;
+            _crumb('automix handoff watch key=$_handoffWatchKey '
+                'position=${v.inSeconds}s playing=${p.state.playing} '
+                'buffering=${p.state.buffering} '
+                'volume=${p.state.volume.toStringAsFixed(1)}');
+          } else if (watchUntil != null && !now.isBefore(watchUntil)) {
+            _handoffWatchKey = '';
+            _handoffWatchUntil = null;
+            _handoffLastLoggedSecond = -1;
+          }
           // Gated to 10Hz: identical scrobble accuracy (wall-clock delta),
           // prefetch is once-per-track. Saves 60Hz DateTime+prefs wakes.
           _tickScrobble(v);
           _maybePrefetchFromPosition(v);
+          _updateCrossfadeSchedule(v);
           state = state.copyWith(position: v);
           // Persist the latest listening position while playback advances so
           // an iOS force-quit or app restart can resume close to this point.
@@ -556,15 +771,22 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
           if (!identical(_player, p)) return;
           // Deliberately NOT copied into state.volume. Every volume change
           // the listener makes goes through setVolume(), so state.volume is
-          // the single source of truth; mpv's value can move with DAC
-          // volume locks, so copying it back would desynchronize the slider.
+          // the single source of truth; mpv's value also moves with mix
+          // fades and DAC volume locks, and copying it back once left the
+          // app at ~0% after a mix (the next mix then faded to silence).
+          // The watchdog puts the deck back if the two ever disagree.
         });
       }),
       p.stream.completed.listen((done) {
         runGuarded('player.completed', () {
           if (!identical(_player, p)) return;
-          // Ignore completion notifications from a player that has since
-          // been replaced. Only the active player may complete the current track.
+          if (_handoffWatchKey == state.current?.queueKey && done) {
+            _crumb('automix handoff active deck completed '
+                'key=$_handoffWatchKey player=${identityHashCode(p)}');
+          }
+          // A deck can emit its final completion event while it is being
+          // retired after a crossfade. Only the currently active deck may
+          // complete the queue's current track.
           if (done) _onTrackCompleted();
         });
       }),
@@ -583,10 +805,14 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
       p.stream.error.listen((e) {
         runGuarded('player.error-event', () {
           if (!identical(_player, p)) return;
+          if (_handoffWatchKey == state.current?.queueKey) {
+            _crumb('automix handoff active deck error '
+                'key=$_handoffWatchKey error=${e.length > 120 ? e.substring(0, 120) : e}');
+          }
           // A rejected audio filter is not a broken stream: the audio
           // keeps playing. Treating it as one restarted the song, then
           // fell back to YouTube, then marked it unavailable and skipped.
-          if (_isFilterGraphError(e)) {
+          if (isFilterGraphError(e)) {
             _onFilterGraphError(e);
             return;
           }
@@ -608,63 +834,1209 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
     ]);
   }
 
+  void _rebindPlayerStreams() {
+    for (final s in _subs) {
+      try {
+        s.cancel();
+      } catch (_) {}
+    }
+    _subs.clear();
+    final p = _player;
+    if (p != null) {
+      _bindPlayerStreams(p);
+    }
+  }
+
+  // -- Crossfade & Standby hand-off engine ---------------------------------
+
+  Future<void> _ensureStandbyPlayer() async {
+    if (_standbyPlayer != null) return;
+    MediaKit.ensureInitialized();
+    final sb = Player(
+      configuration: const PlayerConfiguration(
+        vo: 'null',
+        title: 'LastWave Standby',
+        bufferSize: 16 * 1024 * 1024,
+      ),
+    );
+    _standbyPlayer = sb;
+    await _applyDebugAudioOutput(sb);
+    try {
+      final platform = sb.platform as dynamic;
+      if (platform != null) {
+        try {
+          await platform.setProperty('gapless-audio', 'yes');
+        } catch (_) {}
+        try {
+          await platform.setProperty('cache', 'yes');
+        } catch (_) {}
+        try {
+          await platform.setProperty('cache-on-disk', 'yes');
+        } catch (_) {}
+        final cacheDir = mpvCacheDirPath();
+        await ensureDirExists(cacheDir);
+        try {
+          await platform.setProperty('cache-dir', cacheDir);
+        } catch (_) {}
+        try {
+          await platform.setProperty(
+              'demuxer-max-bytes', '${16 * 1024 * 1024}');
+        } catch (_) {}
+        try {
+          await platform.setProperty('vid', 'no');
+        } catch (_) {}
+        try {
+          await platform.setProperty('stream-lavf-o', 'timeout=15000000');
+        } catch (_) {}
+        if (_currentAudioDevice.isNotEmpty && _currentAudioDevice != 'auto') {
+          try {
+            await sb.setAudioDevice(AudioDevice(_currentAudioDevice, ''));
+          } catch (_) {}
+        }
+        if (_currentAudioFilter.isNotEmpty) {
+          try {
+            await platform.setProperty('af', _currentAudioFilter);
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+    if (!exclusiveApplied) {
+      await _applyLoudness(album: _standbyTrack?.album ?? '');
+      final ready = _standbyPlayer;
+      if (ready != null) await _applyRateAndPitchTo(ready);
+    }
+  }
+
+  void cancelCrossfade() {
+    _crossfadeTimer?.cancel();
+    _crossfadeTimer = null;
+    final ramping = _rateRampTimer != null;
+    _rateRampTimer?.cancel();
+    _rateRampTimer = null;
+    _armedBeatPlan = null;
+    final restoreChain = _crossfading || _standbyArmed || ramping;
+    if (_crossfading || _standbyArmed) {
+      try {
+        _standbyPlayer?.stop();
+        _standbyPlayer?.setVolume(0);
+      } catch (_) {}
+      try {
+        _player?.setVolume(_fullDeckVolume);
+      } catch (_) {}
+    }
+    _mixStartedAt = null;
+    _crossfading = false;
+    _standbyArmed = false;
+    _standbyReady = false;
+    _standbyTrack = null;
+    _standbyStream = null;
+    _standbyIndex = -1;
+    _mixSweepBusy = false;
+    if (restoreChain && !exclusiveApplied) {
+      unawaited(_applyRateAndPitch());
+    }
+  }
+
+  /// Reloads headphone correction, loudness, and the overlap mode from
+  /// prefs. Enabling AutoMix clears crossfade and the reverse, in prefs.
   Future<void> applyAudioPrefs() async {
+    if (_prefs.skipSilenceEnabled && _skipSilenceSupported == null) {
+      // Probe asynchronously; the graph joins the chain (and reaches the
+      // decks) once the probe settles, without blocking the caller.
+      unawaited(_ensureSkipSilenceProbed().then((_) {
+        _rebuildProcessingFilter();
+        return _applyRateAndPitch();
+      }));
+    }
     _rebuildProcessingFilter();
     if (!exclusiveApplied) {
       await _applyLoudness(album: state.current?.album ?? '');
       await _applyRateAndPitch();
     }
+    refreshOverlapPrefs();
     _notifyProcessing();
   }
 
-  static bool _isFilterGraphError(String message) {
-    final lower = message.toLowerCase();
-    // Only classify explicit filter-graph setup failures. Ordinary stream,
-    // network, and decoder errors must continue through the playback retry
-    // path rather than disabling the user's EQ or headphone correction.
-    return lower.contains('filter graph') ||
-        lower.contains('failed to configure filter') ||
-        lower.contains('failed to initialize filter') ||
-        lower.contains('error opening filter') ||
-        lower.contains('error applying option') ||
-        lower.contains('invalid filter') ||
-        lower.contains('filter not found') ||
-        lower.contains('no such filter') ||
-        lower.contains('could not configure filter') ||
-        lower.contains('failed to create filter') ||
-        (lower.contains('lavfi') &&
-            (lower.contains('failed') ||
-                lower.contains('error') ||
-                lower.contains('invalid')));
+  /// Probes skip-silence support once per session, before the filter is
+  /// allowed into any live chain. The bundled libmpv ships FFmpeg with only
+  /// the `equalizer` lavfi filter, so `silenceremove` is expected to be
+  /// absent; probing keeps an unsupported graph from ending the playing
+  /// track's audio.
+  ///
+  /// The graph is only validated when mpv builds a real audio chain, so the
+  /// probe loads a generated silent WAV into a throwaway `ao=null` player
+  /// with the filter pre-set. A track that never loads (decode missing)
+  /// settles as unsupported — dormant is always the safe direction.
+  Future<void>? _skipSilenceProbeFlight;
+
+  Future<void> _ensureSkipSilenceProbed() {
+    if (!_prefs.skipSilenceEnabled || _skipSilenceSupported != null) {
+      return Future.value();
+    }
+    return _skipSilenceProbeFlight ??= _runSkipSilenceProbe();
   }
 
+  static const String _skipSilenceProbeWavName = 'lwsilence_probe.wav';
+
+  Future<void> _runSkipSilenceProbe() async {
+    MediaKit.ensureInitialized();
+    Player? probe;
+    File? wav;
+    var failed = true;
+    StreamSubscription<String>? sub;
+    try {
+      wav = await _writeSilentWav();
+      probe = Player(
+        configuration: const PlayerConfiguration(
+          vo: 'null',
+          title: 'LastWave Probe',
+          bufferSize: 4 * 1024 * 1024,
+        ),
+      );
+      final dyn = probe.platform as dynamic;
+      if (dyn == null) throw StateError('no mpv platform');
+      try {
+        await dyn.setProperty('ao', 'null');
+      } catch (_) {}
+      sub = probe.stream.error.listen((e) {
+        if (isFilterGraphError(e)) failed = true;
+      });
+      try {
+        await dyn.setProperty('af', 'lavfi=[$_skipSilenceFilter]');
+      } catch (_) {
+        failed = true;
+      }
+      await probe.open(Media(wav.path), play: true);
+      final waitStart = DateTime.now();
+      var loaded = false;
+      while (DateTime.now().difference(waitStart) <
+          const Duration(seconds: 3)) {
+        if (probe.state.duration > Duration.zero) {
+          loaded = true;
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      if (loaded) {
+        failed = false;
+        // Grace for a chain init error surfacing just after load.
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+      }
+    } catch (_) {
+      failed = true;
+    } finally {
+      await sub?.cancel();
+      try {
+        await probe?.dispose();
+      } catch (_) {}
+      try {
+        await wav?.delete();
+      } catch (_) {}
+    }
+    _skipSilenceSupported = !failed;
+    _crumb('skip silence probe supported=$_skipSilenceSupported');
+  }
+
+  /// ~0.2 s of 44.1 kHz 16-bit mono silence, enough for one audio chain
+  /// init on a null output.
+  Future<File> _writeSilentWav() async {
+    final dir = Directory(mpvCacheDirPath());
+    await ensureDirExists(dir.path);
+    const sampleRate = 44100;
+    final dataBytes = (sampleRate * 0.2).round() * 2;
+    final bytes = List<int>.filled(44 + dataBytes, 0);
+    void w32(int off, int v) {
+      bytes[off] = v & 0xff;
+      bytes[off + 1] = (v >> 8) & 0xff;
+      bytes[off + 2] = (v >> 16) & 0xff;
+      bytes[off + 3] = (v >> 24) & 0xff;
+    }
+
+    void w16(int off, int v) {
+      bytes[off] = v & 0xff;
+      bytes[off + 1] = (v >> 8) & 0xff;
+    }
+
+    w32(0, 0x46464952); // 'RIFF'
+    w32(4, 36 + dataBytes);
+    w32(8, 0x45564157); // 'WAVE'
+    w32(12, 0x20746D66); // 'fmt '
+    w32(16, 16);
+    w16(20, 1); // PCM
+    w16(22, 1); // mono
+    w32(24, sampleRate);
+    w32(28, sampleRate * 2);
+    w16(32, 2); // block align
+    w16(34, 16); // bits
+    w32(36, 0x61746164); // 'data'
+    w32(40, dataBytes);
+    final file = File('${dir.path}${Platform.pathSeparator}$_skipSilenceProbeWavName');
+    await file.writeAsBytes(bytes, flush: true);
+    return file;
+  }
+
+  void refreshOverlapPrefs() {
+    if (!_overlapEnabled || exclusiveApplied) {
+      cancelCrossfade();
+    }
+  }
+
+  void _updateCrossfadeSchedule(Duration position) {
+    // Crossfade (3–12s) and AutoMix (12–30s, planned per pair) share the
+    // standby deck.
+    if (!_overlapEnabled) {
+      if (_standbyArmed || _crossfading) cancelCrossfade();
+      return;
+    }
+    if (exclusiveApplied) {
+      if (_standbyArmed || _crossfading) cancelCrossfade();
+      return;
+    }
+    if (state.repeatMode == RepeatMode.one) {
+      if (_standbyArmed || _crossfading) cancelCrossfade();
+      return;
+    }
+    if (!state.isPlaying || _resolving || state.error != null) return;
+    // Once the overlap runs, the timer owns it; re-planning mid-mix (the
+    // incoming duration just became known) must not disturb it.
+    if (_crossfading) return;
+    final duration = state.duration;
+    if (duration.inSeconds < 10) return;
+
+    final nextIndex = _nextIndex();
+    if (nextIndex == null || !_queueIndexValid(nextIndex)) {
+      if (_standbyArmed) cancelCrossfade();
+      return;
+    }
+    final nextTrack = state.queue[nextIndex];
+    if (_standbyArmed && _standbyTrack?.queueKey != nextTrack.queueKey) {
+      cancelCrossfade();
+    }
+
+    final plan = _planFor(nextTrack);
+    if (!plan.mixes) {
+      // Album continuity / live / too short: the normal track change
+      // happens at EOF, no overlap.
+      if (_standbyArmed) cancelCrossfade();
+      return;
+    }
+    if (_timedMixEnabled) {
+      _requestAnalyses(position, nextTrack);
+      if (_runBeatSchedule(position, nextTrack, nextIndex, plan)) return;
+    }
+    final fadeDuration = plan.overlap;
+    if (duration < fadeDuration + const Duration(seconds: 8)) {
+      if (_standbyArmed) cancelCrossfade();
+      return;
+    }
+    final remaining = duration - position;
+
+    // 1. Pre-resolve the next track before the overlap window.
+    final resolveLead = fadeDuration + const Duration(seconds: 12);
+    final lead = resolveLead < const Duration(seconds: 30)
+        ? const Duration(seconds: 30)
+        : resolveLead;
+    if (remaining <= lead && remaining > Duration.zero) {
+      _maybeEarlyResolveNextTrack(nextTrack, nextIndex);
+    }
+
+    // 2. Load the standby deck well before the overlap window.
+    if (remaining <= fadeDuration + _armLead &&
+        !_standbyArmed &&
+        _mixGaveUpFor != nextTrack.queueKey) {
+      _armStandbyForNext(nextTrack, nextIndex);
+    }
+
+    // 3. Start the overlap when position enters the window — and only on a
+    // deck that is actually ready.
+    if (remaining <= fadeDuration &&
+        _standbyArmed &&
+        _standbyReady &&
+        _standbyPlayer != null) {
+      _startCrossfade(fadeDuration, sweep: plan.style == MixStyle.filterSweep);
+    }
+
+    // 4. Deck still not ready with the window nearly gone: give up on the
+    // overlap for this track and let the normal track change happen,
+    // instead of firing a half-loaded deck.
+    if (_standbyArmed &&
+        !_standbyReady &&
+        remaining <= fadeDuration - const Duration(seconds: 3)) {
+      _mixGaveUpFor = nextTrack.queueKey;
+      _crumb('automix gave up key=${nextTrack.queueKey} (deck not ready)');
+      cancelCrossfade();
+    }
+  }
+
+  void _maybeEarlyResolveNextTrack(PlayableTrack nextTrack, int nextIndex) {
+    final cacheKey = _playCacheKey(nextTrack, false);
+    if (_playCache.get(cacheKey) != null) return;
+    if (_resolveInflight.containsKey(cacheKey)) return;
+    final now = DateTime.now();
+    if (nextTrack.queueKey == _crossfadeResolvedKey &&
+        now.difference(_lastCrossfadeResolveAttempt).inSeconds < 10) {
+      return;
+    }
+    _crossfadeResolvedKey = nextTrack.queueKey;
+    _lastCrossfadeResolveAttempt = now;
+    unawaited(_resolveRemote(nextTrack).then((stream) {
+      if (stream != null) {
+        final currentNext = _nextIndex();
+        if (currentNext == null || !_queueIndexValid(currentNext)) return;
+        if (state.queue[currentNext].queueKey != nextTrack.queueKey) return;
+        if (exclusiveApplied) return;
+        if (state.repeatMode == RepeatMode.one) return;
+
+        final pos = state.position;
+        final dur = state.duration;
+        final rem = dur - pos;
+        final fade = _currentOverlap();
+        if (fade > Duration.zero &&
+            rem <= fade + _armLead &&
+            !_crossfading &&
+            !_standbyArmed &&
+            _mixGaveUpFor != nextTrack.queueKey &&
+            state.isPlaying) {
+          _armStandbyForNext(nextTrack, currentNext);
+        }
+      }
+    }, onError: (_) {}));
+  }
+
+  Future<void> _armStandbyForNext(PlayableTrack nextTrack, int nextIndex,
+      {BeatMixPlan? beatPlan, ResolvedStream? withStream}) async {
+    if (_standbyArmed || _crossfading) return;
+    if (exclusiveApplied) return;
+    if (state.repeatMode == RepeatMode.one) return;
+
+    final cacheKey = _playCacheKey(nextTrack, false);
+    final stream =
+        withStream ?? _localStream(nextTrack) ?? _playCache.get(cacheKey);
+    if (stream == null) {
+      // Stream resolution is currently in-flight; will arm when finished
+      return;
+    }
+    _standbyArmed = true;
+    _standbyReady = false;
+    _standbyTrack = nextTrack;
+    _standbyIndex = nextIndex;
+    _standbyStream = stream;
+    _armedBeatPlan = beatPlan;
+    final startAt = beatPlan != null && beatPlan.incomingStartAt > 0.05
+        ? Duration(milliseconds: (beatPlan.incomingStartAt * 1000).round())
+        : null;
+
+    await _ensureStandbyPlayer();
+    final sb = _standbyPlayer;
+    if (sb == null) {
+      _standbyArmed = false;
+      _standbyReady = false;
+      _standbyTrack = null;
+      _standbyStream = null;
+      _standbyIndex = -1;
+      return;
+    }
+    try {
+      await sb.setVolume(0);
+      var playUrl = stream.url;
+      if (!playUrl.startsWith('http') && !playUrl.startsWith('file:')) {
+        try {
+          playUrl = Uri.file(playUrl).toString();
+        } catch (_) {}
+      }
+      await _serializedMpv(() async {
+        await _applyLoudnessTo(sb, album: nextTrack.album);
+        await sb.open(
+          Media(playUrl, httpHeaders: stream.requestHeaders, start: startAt),
+          play: false,
+        );
+      });
+      await _applyLoudnessTo(sb, album: nextTrack.album);
+      await _applyRateAndPitchTo(sb);
+      // Safety checks: cancel if playback state or track shifted during open
+      if (!_standbyArmed ||
+          _standbyTrack?.queueKey != nextTrack.queueKey ||
+          !state.isPlaying ||
+          exclusiveApplied) {
+        try {
+          await sb.stop();
+        } catch (_) {}
+        _standbyArmed = false;
+        _standbyReady = false;
+        _standbyTrack = null;
+        _standbyStream = null;
+        _standbyIndex = -1;
+        return;
+      }
+      // Wait until the deck has really loaded the stream (duration known),
+      // so the overlap starts on audible audio, not on a deck still opening.
+      final waitStart = DateTime.now();
+      while (sb.state.duration == Duration.zero &&
+          DateTime.now().difference(waitStart) <
+              const Duration(seconds: 8)) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        if (!_standbyArmed ||
+            _standbyTrack?.queueKey != nextTrack.queueKey ||
+            exclusiveApplied) {
+          return;
+        }
+      }
+      if (sb.state.duration == Duration.zero) return; // never became ready
+      if (_timedMixEnabled &&
+          _prefs.autoMixSpectral &&
+          _sweepSupported == null) {
+        await _probeSweepSupport(sb);
+        if (!_standbyArmed || _standbyTrack?.queueKey != nextTrack.queueKey) {
+          return;
+        }
+      }
+      // Opened, filtered and silent at 0: safe to fade in.
+      _standbyReady = true;
+    } catch (_) {
+      _standbyArmed = false;
+      _standbyReady = false;
+      _standbyTrack = null;
+      _standbyStream = null;
+      _standbyIndex = -1;
+    }
+  }
+
+  // -- Beat-aware AutoMix ---------------------------------------------------
+
+  static double _secs(Duration d) => d.inMicroseconds / 1e6;
+
+  /// The next track's playable stream, if already resolved (memoised for
+  /// a second: this runs on every 10 Hz position tick).
+  ResolvedStream? _nextStreamFor(PlayableTrack next) {
+    final now = DateTime.now();
+    if (_nextStreamMemoKey == next.queueKey &&
+        now.difference(_nextStreamMemoAt) < const Duration(seconds: 1)) {
+      return _nextStreamMemo;
+    }
+    _nextStreamMemoKey = next.queueKey;
+    _nextStreamMemoAt = now;
+    _nextStreamMemo =
+        _localStream(next) ?? _playCache.get(_playCacheKey(next, false));
+    return _nextStreamMemo;
+  }
+
+  String _tailKey(PlayableTrack t, ResolvedStream s, Duration dur) =>
+      AutomixAnalyzer.keyFor('${t.queueKey}@${dur.inSeconds}',
+          AutomixAnalyzer.sourceId(s.cacheKey), AnalysisSide.tail);
+
+  String _headKey(PlayableTrack t, ResolvedStream s) => AutomixAnalyzer.keyFor(
+      t.queueKey, AutomixAnalyzer.sourceId(s.cacheKey), AnalysisSide.head);
+
+  /// Queues the tail of the playing track and the head of the next one
+  /// for analysis. Cheap when already cached or in flight.
+  void _requestAnalyses(Duration position, PlayableTrack next) {
+    if (exclusiveApplied) return;
+    final cur = state.current;
+    final cs = state.stream;
+    final dur = state.duration;
+    // Leave the first seconds of a track to its own buffering.
+    if (cur != null &&
+        cs != null &&
+        position >= const Duration(seconds: 8) &&
+        dur > const Duration(seconds: 40)) {
+      unawaited(_analyzer.request(
+        key: _tailKey(cur, cs, dur),
+        side: AnalysisSide.tail,
+        url: cs.url,
+        headers: cs.requestHeaders,
+        duration: dur,
+      ));
+    }
+    final ns = _nextStreamFor(next);
+    if (ns != null) {
+      unawaited(_analyzer.request(
+        key: _headKey(next, ns),
+        side: AnalysisSide.head,
+        url: ns.url,
+        headers: ns.requestHeaders,
+      ));
+    } else if (dur - position <= const Duration(seconds: 90) &&
+        dur - position > Duration.zero) {
+      // Resolve early enough that the head can be analysed before the mix.
+      final ni = _nextIndex();
+      if (ni != null) _maybeEarlyResolveNextTrack(next, ni);
+    }
+  }
+
+  BeatMixPlan? _beatPlanFor(PlayableTrack next, Duration maxOverlap) {
+    final cur = state.current;
+    final cs = state.stream;
+    final ns = _nextStreamFor(next);
+    if (cur == null || cs == null || ns == null) return null;
+    final tk = _tailKey(cur, cs, state.duration);
+    final hk = _headKey(next, ns);
+    final allowTempo =
+        (state.pitch - 1.0).abs() <= 0.005 && _mixFaults.beatMixAllowed;
+    final key = '$tk>$hk|${maxOverlap.inSeconds}|$allowTempo';
+    if (key == _beatPlanKey) return _beatPlan;
+    final tail = _analyzer.cached(tk);
+    final head = _analyzer.cached(hk);
+    if (tail == null || head == null) return null;
+    final inDur = next.duration > Duration.zero
+        ? _secs(next.duration)
+        : (head.windowEnd < 59.5 ? head.windowEnd : 1e6);
+    final plan = BeatMixPlanner.plan(
+      outgoingTail: tail,
+      incomingHead: head,
+      outgoingDuration: _secs(state.duration),
+      incomingDuration: inDur,
+      maxOverlap: _secs(maxOverlap),
+      allowTempo: allowTempo,
+    );
+    _beatPlanKey = key;
+    _beatPlan = plan;
+    if (plan != null) {
+      _crumb('automix beatplan ${cur.queueKey} -> ${next.queueKey} '
+          '${plan.reason} out=${plan.mixOutStart.toStringAsFixed(2)}s '
+          'in=${plan.incomingCue.toStringAsFixed(2)}s '
+          'overlap=${plan.overlap.toStringAsFixed(1)}s beats=${plan.beats} '
+          'rate=${plan.rate.toStringAsFixed(4)}');
+    } else {
+      _crumb('automix beatplan ${cur.queueKey} -> ${next.queueKey} none');
+    }
+    return plan;
+  }
+
+  /// Drives arm / start for a beat plan. Returns false to let the plain
+  /// timed overlap handle this tick (no plan, or it is already too late).
+  bool _runBeatSchedule(Duration position, PlayableTrack next, int nextIndex,
+      MixPlan mixPlan) {
+    // Already armed the plain way: finish that one.
+    if (_standbyArmed && _armedBeatPlan == null) return false;
+    final bp = _armedBeatPlan ?? _beatPlanFor(next, mixPlan.overlap);
+    if (bp == null) return false;
+    final pos = _secs(position);
+    if (!_standbyArmed && pos >= bp.mixOutStart) {
+      // Seeked past the mix point: let the plain path decide.
+      return false;
+    }
+    if (!_standbyArmed &&
+        pos >= bp.triggerAt - _secs(_armLead) &&
+        _mixGaveUpFor != next.queueKey) {
+      unawaited(_armStandbyForNext(next, nextIndex,
+          beatPlan: bp, withStream: _nextStreamFor(next)));
+      return true;
+    }
+    if (_standbyArmed &&
+        _standbyReady &&
+        _armedBeatPlan != null &&
+        _standbyPlayer != null &&
+        pos >= _armedBeatPlan!.triggerAt - 0.1) {
+      _startBeatMix(_armedBeatPlan!,
+          sweep: mixPlan.style == MixStyle.filterSweep);
+      return true;
+    }
+    if (_standbyArmed && !_standbyReady && pos >= bp.mixOutStart + 2) {
+      _mixGaveUpFor = next.queueKey;
+      _mixFault('gave up key=${next.queueKey} (deck not ready)');
+      cancelCrossfade();
+    }
+    return true;
+  }
+
+  /// Starts the incoming deck muted ahead of the cue, keeps it locked to
+  /// the outgoing beat grid with small speed nudges, and blends on the
+  /// OUTGOING deck's own clock — so a stall or a late start shifts the
+  /// whole mix instead of tearing the beats apart.
+  void _startBeatMix(BeatMixPlan plan, {bool sweep = false}) {
+    if (_crossfading || !_standbyArmed || _standbyPlayer == null) return;
+    final sb = _standbyPlayer!;
+    _crossfading = true;
+    _mixStartedAt = DateTime.now();
+    _crossfadeTargetVolume = _fullDeckVolume / 100;
+    _mixSweepFailed = false;
+    _lastMixSweep = DateTime.fromMillisecondsSinceEpoch(0);
+    _beatMixWallStart = DateTime.now();
+    final speed = state.speed <= 0 ? 1.0 : state.speed;
+    final lock = BeatLock(plan, speed: speed);
+    _beatLock = lock;
+    final spectral = sweep &&
+        _prefs.autoMixSpectral &&
+        _sweepSupported != false;
+    _crumb('automix start key=${_standbyTrack?.queueKey} beat=${plan.beatMatched} '
+        'rate=${plan.rate.toStringAsFixed(4)} '
+        'overlap=${plan.overlap.toStringAsFixed(1)}s sweep=$spectral');
+    try {
+      sb.setVolume(0);
+      if (plan.beatMatched) sb.setRate(speed * plan.rate);
+      unawaited(sb.play());
+    } catch (_) {
+      cancelCrossfade();
+      return;
+    }
+    var spectralStarted = false;
+    var clockBusy = false;
+    var lastOutPos = -1.0;
+    var lastInPos = -1.0;
+    var outMovedAt = DateTime.now();
+    var inMovedAt = DateTime.now();
+    final maxWall = Duration(
+        milliseconds: (((plan.mixOutEnd - plan.triggerAt) / speed + 6) * 1000)
+            .round());
+
+    _crossfadeTimer?.cancel();
+    _crossfadeTimer = Timer.periodic(const Duration(milliseconds: 25),
+        (timer) => _guardedTick(timer, 'beat mix', () {
+      if (!_crossfading) {
+        timer.cancel();
+        return;
+      }
+      final out = _player;
+      if (out == null) return;
+      final outPos = _secs(out.state.position);
+      final progress =
+          ((outPos - plan.mixOutStart) / plan.overlap).clamp(0.0, 1.0);
+
+      // Stall guard: a deck whose clock stops (network stall, decoder
+      // hiccup) must not hold the mix hostage.
+      final tickNow = DateTime.now();
+      final inPosNow = _secs(sb.state.position);
+      if (outPos != lastOutPos) {
+        lastOutPos = outPos;
+        outMovedAt = tickNow;
+      }
+      if (inPosNow != lastInPos) {
+        lastInPos = inPosNow;
+        inMovedAt = tickNow;
+      }
+      const stall = Duration(seconds: 3);
+      if (tickNow.difference(inMovedAt) > stall) {
+        // Incoming deck is stuck: back out; the outgoing song plays on
+        // and the normal track change happens at its end.
+        timer.cancel();
+        _mixFault('incoming deck stalled at ${inPosNow.toStringAsFixed(1)}s');
+        _mixGaveUpFor = _standbyTrack?.queueKey ?? '';
+        cancelCrossfade();
+        return;
+      }
+      if (tickNow.difference(outMovedAt) > stall) {
+        // Outgoing deck is stuck: the incoming one is fine, take it now.
+        timer.cancel();
+        _mixFault('outgoing deck stalled at ${outPos.toStringAsFixed(1)}s');
+        _completeCrossfade();
+        return;
+      }
+      final master = (_crossfadeTargetVolume * 100).clamp(0.0, 100.0);
+      final (og, ig) = plan.beatMatched
+          ? MixPlanner.djGains(progress)
+          : MixPlanner.gains(progress);
+      try {
+        out.setVolume((og * master).clamp(0.0, 100.0));
+        sb.setVolume((ig * master).clamp(0.0, 100.0));
+      } catch (_) {}
+
+      // Phase lock: sample both decks' mpv clocks every tick (the
+      // position stream lags in bursts), act on the average.
+      final now = DateTime.now();
+      if (plan.beatMatched && !clockBusy) {
+        clockBusy = true;
+        unawaited(() async {
+          try {
+            final o = await _deckClock(out);
+            final i = await _deckClock(sb);
+            if (!_crossfading || !identical(_beatLock, lock)) return;
+            lock.sample(o, i);
+            final action = lock.step(DateTime.now());
+            final seekTo = action.seekTo;
+            final rate = action.rate;
+            if (seekTo != null) {
+              await sb.seek(Duration(milliseconds: (seekTo * 1000).round()));
+            } else if (rate != null) {
+              await sb.setRate(rate);
+            }
+          } catch (_) {
+          } finally {
+            clockBusy = false;
+          }
+        }());
+      }
+
+      if (spectral && progress > 0) {
+        if (!spectralStarted) {
+          spectralStarted = true;
+          unawaited(_writeMixSweep(0));
+        } else if (_sweepSupported != false &&
+            !_mixSweepFailed &&
+            !_mixSweepBusy &&
+            now.difference(_lastMixSweep).inMilliseconds >= 200) {
+          _lastMixSweep = now;
+          unawaited(_writeMixSweep(progress));
+        }
+      }
+
+      if (progress >= 1.0 || now.difference(_beatMixWallStart) > maxWall) {
+        timer.cancel();
+        _completeCrossfade();
+      }
+    }));
+  }
+
+  /// Runs one mixer timer tick; an exception ends the mix cleanly instead
+  /// of leaving the decks half-faded with the timer still firing.
+  void _guardedTick(Timer timer, String what, void Function() body) {
+    try {
+      body();
+    } catch (e) {
+      timer.cancel();
+      _mixFault('$what tick threw ${e.runtimeType}');
+      _abortMixSafely();
+    }
+  }
+
+  /// Full level for a deck: the listener's volume, or 100 while a DAC's
+  /// hardware volume is in charge.
+  double get _fullDeckVolume =>
+      (((_lockSoftwareVolume || _hardwareVolume) ? 1.0 : state.volume)
+              .clamp(0.0, 1.0)) *
+          100;
+
+  /// mpv speed the primary deck should have outside a mix.
+  double get _expectedDeckRate {
+    final pitch = state.pitch.clamp(0.5, 1.5).toDouble();
+    if ((pitch - 1.0).abs() > 0.005) return pitch;
+    return state.speed <= 0 ? 1.0 : state.speed;
+  }
+
+  void _mixFault(String why) {
+    _crumb('automix fault #${_mixFaults.faults + 1}: $why');
+    final change = _mixFaults.record();
+    if (change != null) _crumb('automix safety: $change');
+  }
+
+  /// Last-resort reset after an unexpected error in mixer code: whatever
+  /// state the flags were in, end with one audible deck at full level.
+  void _abortMixSafely() {
+    try {
+      cancelCrossfade();
+    } catch (_) {}
+    _crossfadeTimer?.cancel();
+    _crossfadeTimer = null;
+    _crossfading = false;
+    _standbyArmed = false;
+    _standbyReady = false;
+    _armedBeatPlan = null;
+    _mixStartedAt = null;
+    try {
+      _standbyPlayer?.setVolume(0);
+      _player?.setVolume(_fullDeckVolume);
+    } catch (_) {}
+  }
+
+  /// Once a second: compare the decks with what they should be and fix
+  /// any drift (see mix_guard.dart). Runs whether or not AutoMix is on,
+  /// so a leftover from any mix path gets cleaned up.
+  void _startMixWatchdog() {
+    _mixWatchdog?.cancel();
+    _mixWatchdog = Timer.periodic(const Duration(seconds: 1), (_) {
+      try {
+        _runMixWatchdog();
+      } catch (_) {}
+    });
+  }
+
+  void _runMixWatchdog() {
+    final p = _player;
+    if (p == null) return;
+    final sb = _standbyPlayer;
+    final started = _mixStartedAt;
+    final repairs = checkMix(MixGuardInput(
+      mixing: _crossfading,
+      armed: _standbyArmed,
+      ramping: _rateRampTimer != null,
+      fullVolume: _fullDeckVolume,
+      expectedRate: _expectedDeckRate,
+      primary: DeckReading(
+          volume: p.state.volume, playing: p.state.playing, rate: p.state.rate),
+      standby: sb == null
+          ? null
+          : DeckReading(
+              volume: sb.state.volume,
+              playing: sb.state.playing,
+              rate: sb.state.rate),
+      mixAge:
+          started == null ? Duration.zero : DateTime.now().difference(started),
+      resolving: _resolving,
+    ));
+    final confirmed = repairs
+        .where((r) =>
+            r == MixRepair.abortStuckMix || _pendingRepairs.contains(r))
+        .toList();
+    _pendingRepairs = repairs.toSet();
+    for (final r in confirmed) {
+      _pendingRepairs.remove(r);
+      _mixFault('watchdog ${r.name}');
+      switch (r) {
+        case MixRepair.abortStuckMix:
+          if (_standbyReady && _standbyTrack != null) {
+            _completeCrossfade();
+          } else {
+            _abortMixSafely();
+          }
+        case MixRepair.silenceStandby:
+          try {
+            sb?.setVolume(0);
+            if (!_standbyArmed) sb?.stop();
+          } catch (_) {}
+        case MixRepair.restorePrimaryVolume:
+          try {
+            p.setVolume(_fullDeckVolume);
+          } catch (_) {}
+        case MixRepair.restoreRate:
+          if (!exclusiveApplied) unawaited(_applyRateAndPitchTo(p));
+      }
+    }
+  }
+
+  /// mpv's own playback clock (`time-pos`), read now. Falls back to the
+  /// last streamed position.
+  Future<double> _deckClock(Player p) async {
+    try {
+      final v =
+          await (p.platform as dynamic).getProperty('time-pos') as String;
+      final d = double.tryParse(v);
+      if (d != null) return d;
+    } catch (_) {}
+    return _secs(p.state.position);
+  }
+
+  /// Eases the (new) primary deck's tempo back to the user's speed after
+  /// a beat-matched hand-off, instead of jumping.
+  void _rampRateBack(Player deck, double from) {
+    _rateRampTimer?.cancel();
+    final to = state.speed <= 0 ? 1.0 : state.speed;
+    if ((from - to).abs() < 0.001) {
+      unawaited(_applyRateAndPitchTo(deck));
+      return;
+    }
+    const steps = 80; // 8 s
+    var i = 0;
+    _rateRampTimer = Timer.periodic(const Duration(milliseconds: 100), (t) {
+      if (!identical(_player, deck)) {
+        t.cancel();
+        _rateRampTimer = null;
+        return;
+      }
+      i++;
+      final p = i / steps;
+      final s = p * p * (3 - 2 * p);
+      try {
+        deck.setRate(from + (to - from) * s);
+      } catch (_) {}
+      if (i >= steps) {
+        t.cancel();
+        _rateRampTimer = null;
+        unawaited(_applyRateAndPitchTo(deck));
+      }
+    });
+  }
+
+  /// Writes the sweep filter once on the paused standby deck and listens
+  /// for mpv rejecting it. Settles [_sweepSupported] for the session.
+  Future<void> _probeSweepSupport(Player sb) async {
+    var failed = false;
+    StreamSubscription<String>? sub;
+    try {
+      sub = sb.stream.error.listen((e) {
+        if (isFilterGraphError(e)) failed = true;
+      });
+      await _setAf(sb, _playbackAf(sweep: TimedMixSweep.incoming(0)));
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+    } catch (_) {
+      failed = true;
+    } finally {
+      await sub?.cancel();
+    }
+    try {
+      await _setAf(sb, _playbackAf());
+    } catch (_) {}
+    _sweepSupported = !failed;
+    _crumb('automix sweep probe supported=$_sweepSupported');
+  }
+
+  /// mpv rejected an audio filter. During a mix that is the sweep: drop
+  /// it for the rest of the session and keep mixing on volume alone.
   void _onFilterGraphError(String text) {
     if (!_filterErrorLogged) {
       _filterErrorLogged = true;
       _crumb('filter rejected (not a stream error): '
           '${text.length > 120 ? text.substring(0, 120) : text}');
     }
-    // A rejected EQ / headphone graph can leave the track silent. Disable
-    // processing for this session and reopen at the previous position.
-    if (_currentAudioFilter.isNotEmpty && !_processingDisabled) {
-      _processingDisabled = true;
-      _crumb('processing filter rejected -> disabled, reopening');
-      _rebuildProcessingFilter();
-      final idx = state.currentIndex;
-      final pos = state.position;
-      final key = state.current?.queueKey;
-      unawaited(runGuardedAsync('filter-recover', () async {
-        try {
-          await _applyRateAndPitch();
-        } catch (_) {}
-        if (key != null && pos > const Duration(seconds: 3)) {
-          _resumeKey = key;
-          _resumeAt = pos;
-        }
-        await _resolveAndOpen(idx, forceRefresh: false);
-      }));
-      _notifyProcessing();
+    final mixing = _crossfading || _standbyArmed || _mixSweepBusy;
+    if (!mixing) {
+      // A rejected EQ / headphone graph leaves the track with NO audio
+      // (mpv ends the file). Drop processing for the session and reopen
+      // the song where it was, instead of failing every track.
+      if (_currentAudioFilter.isNotEmpty && !_processingDisabled) {
+        _processingDisabled = true;
+        _crumb('processing filter rejected -> disabled, reopening');
+        _rebuildProcessingFilter();
+        final idx = state.currentIndex;
+        final pos = state.position;
+        final key = state.current?.queueKey;
+        unawaited(runGuardedAsync('filter-recover', () async {
+          try {
+            await _applyRateAndPitch();
+          } catch (_) {}
+          if (key != null && pos > const Duration(seconds: 3)) {
+            _resumeKey = key;
+            _resumeAt = pos;
+          }
+          await _resolveAndOpen(idx, forceRefresh: false);
+        }));
+        _notifyProcessing();
+      }
+      return;
     }
+    _sweepSupported = false;
+    if (_mixSweepFailed) return;
+    _mixSweepFailed = true;
+    unawaited(() async {
+      try {
+        await _setAf(_player, _playbackAf());
+        await _setAf(_standbyPlayer, _playbackAf());
+      } catch (_) {}
+    }());
+  }
+
+  void _startCrossfade(Duration fadeDuration, {bool sweep = false}) {
+    if (_crossfading || !_standbyArmed || _standbyPlayer == null) return;
+    _crossfading = true;
+    _crossfadeDuration = fadeDuration;
+    _crossfadeStartTime = DateTime.now();
+    _mixStartedAt = DateTime.now();
+    _crossfadeTargetVolume = _fullDeckVolume / 100;
+    _mixSweepFailed = false;
+    _lastMixSweep = DateTime.fromMillisecondsSinceEpoch(0);
+    final spectral = sweep &&
+        _timedMixEnabled &&
+        _prefs.autoMixSpectral &&
+        _sweepSupported != false;
+    _crumb('automix start key=${_standbyTrack?.queueKey} '
+        'overlap=${fadeDuration.inSeconds}s sweep=$spectral '
+        'out_player=${identityHashCode(_player)} '
+        'out_pos=${_player?.state.position.inSeconds ?? -1}s '
+        'in_player=${identityHashCode(_standbyPlayer)} '
+        'in_pos=${_standbyPlayer?.state.position.inSeconds ?? -1}s '
+        'in_playing=${_standbyPlayer?.state.playing}');
+
+    try {
+      unawaited(_standbyPlayer!.play());
+    } catch (_) {
+      cancelCrossfade();
+      return;
+    }
+    if (spectral) {
+      unawaited(_writeMixSweep(0));
+    }
+
+    _crossfadeTimer?.cancel();
+    _crossfadeTimer = Timer.periodic(const Duration(milliseconds: 25),
+        (timer) => _guardedTick(timer, 'crossfade', () {
+      if (!_crossfading) {
+        timer.cancel();
+        return;
+      }
+      final elapsed = DateTime.now().difference(_crossfadeStartTime!);
+      final progress = (elapsed.inMilliseconds /
+              _crossfadeDuration!.inMilliseconds)
+          .clamp(0.0, 1.0);
+      final masterVol100 = (_crossfadeTargetVolume * 100).clamp(0.0, 100.0);
+
+      // Smoothed equal-power curve: level loudness, gentle at both ends.
+      final (outGain, inGain) = _timedMixEnabled
+          ? MixPlanner.gains(progress)
+          : (math.cos(progress * math.pi / 2), math.sin(progress * math.pi / 2));
+      final outVol = outGain * masterVol100;
+      final inVol = inGain * masterVol100;
+
+      try {
+        _player?.setVolume(outVol.clamp(0.0, 100.0));
+        _standbyPlayer?.setVolume(inVol.clamp(0.0, 100.0));
+      } catch (_) {}
+
+      if (spectral &&
+          _sweepSupported != false &&
+          !_mixSweepFailed &&
+          !_mixSweepBusy &&
+          DateTime.now().difference(_lastMixSweep).inMilliseconds >= 200) {
+        _lastMixSweep = DateTime.now();
+        unawaited(_writeMixSweep(progress));
+      }
+
+      if (progress >= 1.0) {
+        timer.cancel();
+        _completeCrossfade();
+      }
+    }));
+  }
+
+  /// Low-pass on the way out, high-pass opening on the way in.
+  /// A rejected filter restores the chain without the sweep and the
+  /// rest of the overlap stays a volume mix.
+  Future<void> _writeMixSweep(double progress) async {
+    if (_mixSweepFailed || exclusiveApplied) return;
+    _mixSweepBusy = true;
+    try {
+      await _setAf(_player, _playbackAf(sweep: TimedMixSweep.outgoing(progress)));
+      await _setAf(
+          _standbyPlayer, _playbackAf(sweep: TimedMixSweep.incoming(progress)));
+    } catch (_) {
+      _mixSweepFailed = true;
+      try {
+        await _setAf(_player, _playbackAf());
+        await _setAf(_standbyPlayer, _playbackAf());
+      } catch (_) {}
+    } finally {
+      _mixSweepBusy = false;
+    }
+  }
+
+  Future<void> _setAf(Player? player, String af) async {
+    final dyn = player?.platform;
+    if (dyn == null) return;
+    await (dyn as dynamic).setProperty('af', af);
+  }
+
+  void _completeCrossfade() {
+    try {
+      _completeCrossfadeUnsafe();
+    } catch (e) {
+      _mixFault('hand-off threw ${e.runtimeType}');
+      _abortMixSafely();
+    }
+  }
+
+  void _completeCrossfadeUnsafe() {
+    if (!_crossfading) return;
+    _mixStartedAt = null;
+    _crossfadeTimer?.cancel();
+    _crossfadeTimer = null;
+
+    final incomingTrack = _standbyTrack;
+    final incomingIndex = _standbyIndex;
+    final incomingStream = _standbyStream;
+    final sb = _standbyPlayer;
+
+    if (incomingTrack == null || sb == null) {
+      cancelCrossfade();
+      return;
+    }
+
+    _flushScrobble(completed: true);
+
+    final oldPrimary = _player;
+    _crumb('automix handoff begin key=${incomingTrack.queueKey} '
+        'incoming_player=${identityHashCode(sb)} '
+        'incoming_pos=${sb.state.position.inSeconds}s '
+        'incoming_playing=${sb.state.playing} '
+        'incoming_volume=${sb.state.volume.toStringAsFixed(1)} '
+        'outgoing_player=${identityHashCode(oldPrimary)}');
+
+    final beatPlan = _armedBeatPlan;
+    _armedBeatPlan = null;
+    if (beatPlan != null) {
+      final meanErr = _beatLock?.meanAudibleError ?? 0.0;
+      _beatLock = null;
+      _crumb('automix handoff key=${incomingTrack.queueKey} '
+          'beat=${beatPlan.beatMatched} '
+          'phase_err_ms=${(meanErr * 1000).round()}');
+    }
+    try {
+      sb.setVolume(_fullDeckVolume);
+      if (beatPlan != null && beatPlan.beatMatched) {
+        // Drop the sweep now; tempo glides home over a few bars.
+        unawaited(_setAf(sb, _playbackAf()).catchError((_) {}));
+      } else {
+        // Drop the sweep filter on the deck that is now primary.
+        unawaited(_applyRateAndPitchTo(sb));
+      }
+      unawaited(_applyLoudnessTo(sb, album: incomingTrack.album));
+    } catch (_) {}
+    // Promote the incoming deck before stopping the outgoing one. Stopping
+    // the old deck can emit a final completion event; its listener now checks
+    // player identity, so that stale event cannot end the newly active track.
+    _player = sb;
+    _standbyPlayer = oldPrimary;
+    _rebindPlayerStreams();
+    try {
+      if (oldPrimary != null) {
+        final retired = oldPrimary;
+        _crumb('automix retired stop requested '
+            'player=${identityHashCode(retired)}');
+        unawaited(() async {
+          try {
+            await retired.stop();
+            _crumb('automix retired stop completed '
+                'player=${identityHashCode(retired)}');
+          } catch (e) {
+            _crumb('automix retired stop failed '
+                'player=${identityHashCode(retired)} error=${e.runtimeType}');
+          }
+        }());
+        retired.setVolume(0);
+      }
+    } catch (_) {}
+    // The deck that just faded out still carries the low-pass sweep; clear
+    // it so the next mix does not start from a darkened signal.
+    unawaited(_setAf(oldPrimary, _playbackAf()).catchError((_) {}));
+    if (beatPlan != null && beatPlan.beatMatched) {
+      _rampRateBack(sb, sb.state.rate);
+    }
+
+    final trackDur = sb.state.duration;
+    // The incoming deck has already been playing for the whole overlap, so
+    // it keeps ITS real position — resetting the clock to 0 here made the
+    // new track look (and scrobble/lyric-sync) as if it restarted.
+    final livePos = sb.state.position;
+    // A deck that somehow stayed paused must not hand over silence.
+    if (!sb.state.playing) {
+      try {
+        unawaited(sb.play());
+      } catch (_) {}
+    }
+
+    _activeQueueKey = incomingTrack.queueKey;
+    _audioClockKey = incomingTrack.queueKey;
+    _audioClockStart = DateTime.now();
+    _audioOpenDoneAt = DateTime.now();
+
+    state = state.copyWith(
+      currentIndex: incomingIndex,
+      current: incomingTrack,
+      stream: incomingStream,
+      bitrateKbps: incomingStream?.bitrateKbps,
+      isPlaying: true,
+      isBuffering: false,
+      position: livePos > Duration.zero ? livePos : Duration.zero,
+      duration: trackDur,
+      clearError: true,
+    );
+    _handoffWatchKey = incomingTrack.queueKey;
+    _handoffWatchUntil = DateTime.now().add(const Duration(seconds: 18));
+    _handoffLastLoggedSecond = -1;
+    _crumb('automix handoff promoted key=${incomingTrack.queueKey} '
+        'player=${identityHashCode(sb)} '
+        'position=${livePos.inSeconds}s playing=${sb.state.playing} '
+        'volume=${sb.state.volume.toStringAsFixed(1)}');
+
+    _beginScrobbleWindow(incomingTrack);
+
+    _crossfading = false;
+    _standbyArmed = false;
+    _standbyReady = false;
+    _standbyTrack = null;
+    _standbyStream = null;
+    _standbyIndex = -1;
+
+    unawaited(_refreshAoFormat());
+    _prefetchNeighbors();
+    _maybeRefillRadio();
+    _schedulePersist();
   }
 
   /// Ordered teardown for app quit: awaits the queued mpv stop/dispose
@@ -672,8 +2044,11 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
   /// (release-only `flutter_windows+1e220` crash on close).
   Future<void> disposePlayer() async {
     unawaited(IosNowPlayingBridge.clear());
+    _mixWatchdog?.cancel();
+    _mixWatchdog = null;
     // Flush any past-threshold window before tearing down (manual pause/
     // app close would otherwise leave it only as “Scrobbling now”).
+    cancelCrossfade();
     _flushScrobble(completed: false);
     // Flush the most recent queue and position before tearing down the player.
     _persistNow();
@@ -688,6 +2063,14 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
     _sleepTimer?.cancel();
     _persistThrottle?.cancel();
     _persistThrottle = null;
+    final standby = _standbyPlayer;
+    _standbyPlayer = null;
+    if (standby != null) {
+      try {
+        await standby.stop();
+        await standby.dispose();
+      } catch (_) {}
+    }
     final player = _player;
     _player = null;
     if (player != null) {
@@ -722,6 +2105,7 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
     bool startShuffled = false,
     bool endlessRadio = false,
   }) async {
+    cancelCrossfade();
     await ensurePlayer();
     if (tracks.isEmpty) return;
     var index = startIndex.clamp(0, tracks.length - 1);
@@ -879,6 +2263,11 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
       }
       return;
     }
+    // Pausing mid-mix must silence the incoming deck too, not just the
+    // outgoing one; the mix re-plans from where playback resumes.
+    if (state.isPlaying && (_crossfading || _standbyArmed)) {
+      cancelCrossfade();
+    }
     try {
       await _player?.playOrPause();
     } catch (_) {}
@@ -900,6 +2289,7 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
   }
 
   Future<void> pause() async {
+    cancelCrossfade();
     try {
       await _player?.pause();
     } catch (_) {}
@@ -907,6 +2297,7 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
   }
 
   Future<void> seek(Duration position) async {
+    cancelCrossfade();
     await _player?.seek(position);
     state = state.copyWith(position: position);
     _schedulePersist();
@@ -919,13 +2310,18 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
   }
 
   Future<void> setVolume(double volume, {bool software = true}) async {
-    final v = volume.clamp(0.0, 1.0).toDouble();
+    final v = volume.clamp(0.0, 1.0);
     state = state.copyWith(volume: v);
+    _hardwareVolume = !software;
     if (!software || _lockSoftwareVolume) {
       await _player?.setVolume(100);
       return;
     }
-    await _player?.setVolume(v * 100);
+    if (_crossfading) {
+      _crossfadeTargetVolume = _fullDeckVolume / 100;
+      return;
+    }
+    await _player?.setVolume(_fullDeckVolume);
   }
 
   /// Apply WASAPI exclusive / device to the existing libmpv player.
@@ -946,6 +2342,18 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
       return;
     }
     _lockSoftwareVolume = lockSoftwareVolume;
+    _currentAudioDevice = mpvDevice;
+    if (exclusive) {
+      cancelCrossfade();
+      final standby = _standbyPlayer;
+      _standbyPlayer = null;
+      if (standby != null) {
+        try {
+          await standby.stop();
+          await standby.dispose();
+        } catch (_) {}
+      }
+    }
     final player = _player;
     if (player == null) {
       exclusiveApplied = false;
@@ -1045,16 +2453,35 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
     _notifyProcessing();
   }
 
+  /// Silence-trimming graph (mpv `silenceremove`). Parameters mirror the
+  /// Android Media3 skip-silence processor: -30 dBFS threshold
+  /// (1024/32768), 100 ms minimum silence duration, and up to 2 s of a
+  /// detected gap kept in place. Interior trimming keeps short natural
+  /// pauses untouched (a gap shorter than the keep window is a no-op).
+  static const String _skipSilenceFilter = 'silenceremove='
+      'start_periods=1:start_duration=0.1:start_threshold=-30dB:'
+      'stop_periods=-1:stop_duration=0.1:stop_threshold=-30dB:'
+      'stop_silence=2';
+
+  bool get _skipSilenceActive =>
+      _prefs.skipSilenceEnabled && _skipSilenceSupported == true;
+
   void _rebuildProcessingFilter() {
     _hpFilter = HeadphoneProfiles.byId(_prefs.headphoneProfile).lavfiFilter;
     _currentAudioFilter = _processingDisabled
         ? ''
-        : mergeEqualizerAndHeadphone(_eqFilter, _hpFilter);
+        : mergeEqualizerAndHeadphone(
+            _eqFilter,
+            _hpFilter,
+            _skipSilenceActive ? 'lavfi=[$_skipSilenceFilter]' : '',
+          );
   }
 
   /// EQ + headphone correction, plus scaletempo when pitch is not 1.
-  String _playbackAf() {
-    final base = _currentAudioFilter;
+  /// [sweep] is the timed-mix low-pass or high-pass, appended inside
+  /// the same lavfi graph.
+  String _playbackAf({String sweep = ''}) {
+    final base = afWithSweep(_currentAudioFilter, sweep);
     final pitch = state.pitch.clamp(0.5, 1.5).toDouble();
     if ((pitch - 1.0).abs() <= 0.005) return base;
     final rate = state.speed <= 0 ? 1.0 : state.speed;
@@ -1072,6 +2499,10 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
   Future<void> _applyRateAndPitch() async {
     final primary = _player;
     if (primary != null) await _applyRateAndPitchTo(primary);
+    if (_standbyArmed) {
+      final sb = _standbyPlayer;
+      if (sb != null) await _applyRateAndPitchTo(sb);
+    }
   }
 
   Future<void> _applyRateAndPitchTo(Player player) async {
@@ -1113,6 +2544,9 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
 
   Future<void> _applyLoudness({String album = ''}) async {
     await _applyLoudnessTo(_player, album: album);
+    if (_standbyPlayer != null) {
+      await _applyLoudnessTo(_standbyPlayer, album: _standbyTrack?.album ?? album);
+    }
   }
 
   /// mpv replaygain stage. Composes with `af` (EQ, headphone, pitch)
@@ -1231,6 +2665,7 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
   }
 
   Future<void> next() async {
+    cancelCrossfade();
     final nextIndex = _nextIndex();
     if (nextIndex == null) return;
     state = state.copyWith(
@@ -1245,6 +2680,7 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
   }
 
   Future<void> previous() async {
+    cancelCrossfade();
     if (state.position > const Duration(seconds: 5)) {
       await seek(Duration.zero);
       return;
@@ -1271,6 +2707,7 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
 
   Future<void> seekToQueueItem(int index) async {
     if (index < 0 || index >= state.queue.length) return;
+    cancelCrossfade();
     _unavailable.remove(state.queue[index].queueKey);
     state = state.copyWith(
       currentIndex: index,
@@ -1284,6 +2721,7 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
   }
 
   Future<void> toggleShuffle() async {
+    cancelCrossfade();
     final enabled = !state.shuffleEnabled;
     _rebuildShuffleOrder(state.queue.length, state.currentIndex);
     state = state.copyWith(shuffleEnabled: enabled);
@@ -1291,6 +2729,7 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
   }
 
   Future<void> cycleRepeat() async {
+    cancelCrossfade();
     final next = switch (state.repeatMode) {
       RepeatMode.off => RepeatMode.all,
       RepeatMode.all => RepeatMode.one,
@@ -1301,6 +2740,8 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
   }
 
   Future<void> setSpeed(double speed) async {
+    _rateRampTimer?.cancel();
+    _rateRampTimer = null;
     // Continuous control is 0.5×–1.5×. 2.0× stays available as a preset.
     final clamped = speed.clamp(0.5, 2.0).toDouble();
     state = state.copyWith(speed: clamped);
@@ -1311,6 +2752,8 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
 
   /// Pitch is independent of the speed control. Clamped to 0.5×–1.5×.
   Future<void> setPitch(double pitch) async {
+    _rateRampTimer?.cancel();
+    _rateRampTimer = null;
     final clamped = pitch.clamp(0.5, 1.5).toDouble();
     state = state.copyWith(pitch: clamped);
     await _applyRateAndPitch();
@@ -1332,6 +2775,7 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
 
     final resumeAt = state.position;
     final shouldPlay = state.isPlaying;
+    cancelCrossfade();
     await _prefs.setStreamingQuality(quality);
     _unavailable.remove(track.queueKey);
     _losslessBypass.remove(track.queueKey);
@@ -1399,6 +2843,7 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
   }
 
   Future<void> stopAndClear() async {
+    cancelCrossfade();
     _flushScrobble(completed: false);
     _resolveGeneration++;
     _resolving = false;
@@ -1408,6 +2853,7 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
     try {
       await _serializedMpv(() async {
         await _player?.stop();
+        await _standbyPlayer?.stop();
       });
     } catch (_) {}
     _lastWasDash = false;
@@ -2047,6 +3493,7 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
                 wantedQueueKey)) {
       return;
     }
+    cancelCrossfade();
 
     // Upgrade track artwork if lossless stream supplied official studio artwork
     var effectiveTrack = track;
@@ -2252,6 +3699,15 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
   }
 
   Future<void> _onPlayerError() async {
+    // The outgoing deck died during an AutoMix overlap: the incoming deck
+    // is already playing, so finish the hand-off instead of restarting
+    // the song that was ending anyway.
+    if (_crossfading && _standbyReady && _standbyTrack != null) {
+      _crumb('automix outgoing error -> early handoff '
+          'key=${_standbyTrack?.queueKey}');
+      _completeCrossfade();
+      return;
+    }
     final track = state.current;
     final generation = _resolveGeneration;
     if (track == null || _resolving || state.error != null ||
@@ -2319,6 +3775,11 @@ class PlaybackService extends StateNotifier<PlayerSnapshot> {
   }
 
   void _onTrackCompleted() {
+    if (_crossfading) {
+      _completeCrossfade();
+      return;
+    }
+    cancelCrossfade();
     if (_resolving || state.error != null) return;
     // A late EOF from the stream that was just torn down (retry, skip)
     // lands after the new open has reset position/duration to zero.
@@ -2934,9 +4395,14 @@ class PrefsHandle {
   int get scrobblePercent => _prefs.scrobblePercent;
   bool get scrobblerEnabled => _prefs.scrobblerEnabled;
   bool get syncYtHistory => _prefs.syncYtHistory;
+  bool get crossfadeEnabled => _prefs.crossfadeEnabled;
+  int get crossfadeSeconds => _prefs.crossfadeSeconds;
   bool get wasapiExclusive => _prefs.wasapiExclusive;
   String get loudnessMode => _prefs.loudnessMode;
   String get headphoneProfile => _prefs.headphoneProfile;
+  bool get autoMixEnabled => _prefs.autoMixEnabled;
+  int get autoMixSeconds => _prefs.autoMixSeconds;
+  bool get autoMixSpectral => _prefs.autoMixSpectral;
   bool get equalizerEnabled => _prefs.equalizerEnabled;
   bool get studioClarityEnabled => _prefs.studioClarityEnabled;
   Prefs get rawPrefs => _prefs;

@@ -11,7 +11,7 @@ import '../theme/wave_icons.dart';
 ///
 /// [id] is the `id` of the `_Group` it scrolls to; [section] is the rail
 /// section that group lives in. [keywords] lists the individual settings
-/// inside the group, so a search for an individual setting finds its Playback card.
+/// inside the group, so a search for "crossfade" finds the Playback card.
 class SettingsSearchEntry {
   final String id;
   final String section;
@@ -62,8 +62,8 @@ const settingsSearchEntries = <SettingsSearchEntry>[
     id: 'playback.main',
     section: 'playback',
     title: 'Playback',
-    subtitle: 'Gapless and output behaviour',
-    keywords: 'autoplay similar gapless radio queue ends',
+    subtitle: 'Gapless, crossfade and output behaviour',
+    keywords: 'autoplay similar crossfade gapless radio queue ends',
   ),
   SettingsSearchEntry(
     id: 'audio.output',
@@ -95,11 +95,26 @@ const settingsSearchEntries = <SettingsSearchEntry>[
     keywords: 'headphone eq correction',
   ),
   SettingsSearchEntry(
+    id: 'audio.automix',
+    section: 'audio',
+    title: 'AutoMix',
+    subtitle: 'Timed overlap between tracks',
+    keywords: 'automix crossfade mix transition overlap',
+  ),
+  SettingsSearchEntry(
     id: 'audio.equalizer',
     section: 'audio',
     title: 'Equalizer & Sound FX',
-    subtitle: '10-band ISO curves',
-    keywords: 'eq equalizer studio master clarity preset bands sound fx',
+    subtitle: '10-band and parametric curves',
+    keywords: 'eq equalizer parametric studio master clarity preset bands '
+        'sound fx preamp',
+  ),
+  SettingsSearchEntry(
+    id: 'audio.silence',
+    section: 'audio',
+    title: 'Skip silence',
+    subtitle: 'Trim long silences between song sections',
+    keywords: 'skip silence trim gap quiet silenceremove',
   ),
   SettingsSearchEntry(
     id: 'downloads.offline',
