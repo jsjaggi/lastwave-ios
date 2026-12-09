@@ -11,69 +11,69 @@ import 'package:fluent_ui/fluent_ui.dart';
 /// `features/lyrics/lyrics_view.dart` that was their only importer):
 /// do not recreate it, and do not copy values out of it.
 ///
-/// Wave direction:
-/// - Neutral graphite base (#0E0E0E / #161616 / #1E1E1E), off-white text.
+/// Wave direction (Apple Music-inspired identity):
+/// - Near-black dark base (#0D0D0D / #1C1C1E / #2C2C2E), white text, and a
+///   white light base (#F2F2F7 grouped canvas over white cards).
 /// - NO blue/navy theme, NO giant pills (pill shapes are allowed ONLY for
 ///   [WaveChip]-style chips and circular transport buttons). Radii come
 ///   from the [WaveRadius] ladder — never a loose numeric literal.
-/// - The base stays neutral; artwork drives personality. The off-white
-///   accent is used sparingly (play affordance, progress fill, selection),
-///   never as large tinted surfaces.
+/// - The Music red accent ([defaultAccent], #FA233B) drives play
+///   affordances, progress fills and selection; artwork still drives
+///   personality, and large tinted surfaces stay out.
 class WaveColors {
   WaveColors._();
 
-  // Neutral base — true graphite, zero blue.
-  static const background = Color(0xFF0E0E0E);
-  static const backgroundDeep = Color(0xFF0A0A0A);
-  static const surface = Color(0xFF161616);
-  static const surfaceRaised = Color(0xFF1E1E1E);
-  static const surfaceOverlay = Color(0xFF262626);
+  // Dark base — Apple Music near-black ladder (iOS systemGray 6→5→4).
+  static const background = Color(0xFF0D0D0D);
+  static const backgroundDeep = Color(0xFF000000);
+  static const surface = Color(0xFF1C1C1E);
+  static const surfaceRaised = Color(0xFF2C2C2E);
+  static const surfaceOverlay = Color(0xFF3A3A3C);
 
-  // Translucent shells painted over Mica.
-  static const panelTranslucent = Color(0xE6161616);
-  static const dockTranslucent = Color(0xF2141414);
-  static const railTranslucent = Color(0xE60E0E0E);
+  // Translucent shells painted over the base.
+  static const panelTranslucent = Color(0xE61C1C1E);
+  static const dockTranslucent = Color(0xF21C1C1E);
+  static const railTranslucent = Color(0xE60D0D0D);
 
-  static const outline = Color(0xFF2B2B2B);
-  static const outlineSoft = Color(0xFF1F1F1F);
+  static const outline = Color(0xFF38383A);
+  static const outlineSoft = Color(0xFF252527);
 
-  static const textPrimary = Color(0xFFF5F4F0);
-  static const textSecondary = Color(0xFFA8A6A0);
+  static const textPrimary = Color(0xFFFFFFFF);
+  static const textSecondary = Color(0xFFABABB1);
 
   /// Meta tier (timestamps, captions, column sub-headers).
   ///
-  /// Sits at 4.7:1 on the raised surface — it used to be `#6E6C66` (3.2:1
-  /// raised, 2.9:1 overlay), which is squinty for 11–12px text. Still
-  /// clearly quieter than [textSecondary].
-  static const textTertiary = Color(0xFF8A8880);
+  /// Sits above 4:1 on the lightest raised surface. Still clearly
+  /// quieter than [textSecondary].
+  static const textTertiary = Color(0xFF9E9EA3);
 
-  // Neutral accent — off-white. Play / progress / selected use this
-  // by default; artwork tint may override sparingly at runtime.
-  static const defaultAccent = Color(0xFFF5F4F0);
+  // Accent — Apple Music red. Play / progress / selected use this;
+  // artwork tint may override sparingly at runtime.
+  static const defaultAccent = Color(0xFFFA233B);
   static const success = Color(0xFF7BE3A8);
   static const warn = Color(0xFFE0A030);
   static const danger = Color(0xFFE0506A);
 
-  // Light — restrained pearl neutrals, not a stack of identical whites.
-  // Page: soft neutral canvas · nav: slightly shaded · content: near-white
-  // · cards: soft white · raised controls/flyouts: pure white.
-  static const lightBackground = Color(0xFFF3F3F1);
-  static const lightNavBackground = Color(0xFFEDEDEB);
-  static const lightContent = Color(0xFFF8F8F6);
-  static const lightSurface = Color(0xFFFCFCFA);
+  // Light — iOS grouped whites: page canvas, shaded nav, content sheet,
+  // cards and raised controls step up to pure white.
+  static const lightBackground = Color(0xFFF2F2F7);
+  static const lightNavBackground = Color(0xFFECECF1);
+  static const lightContent = Color(0xFFF7F7FA);
+  static const lightSurface = Color(0xFFFCFCFE);
   static const lightSurfaceRaised = Color(0xFFFFFFFF);
-  static const lightOverlay = Color(0xFFEEEEEB);
-  static const lightOutline = Color(0xFFDADAD5);
-  static const lightOutlineSoft = Color(0xFFE5E5E0);
-  static const lightTextPrimary = Color(0xFF1B1A19);
-  static const lightTextSecondary = Color(0xFF605E5C);
+  static const lightOverlay = Color(0xFFE9E9EF);
+  static const lightOutline = Color(0xFFD1D1D6);
+  static const lightOutlineSoft = Color(0xFFE2E2E7);
+  static const lightTextPrimary = Color(0xFF0D0D0F);
+  static const lightTextSecondary = Color(0xFF66666C);
 
-  /// Meta tier — remains above 4:1 on the pearl canvas and hover surface.
-  static const lightTextTertiary = Color(0xFF74726F);
+  /// Meta tier — remains above 4:1 on the overlay surface and above 4.5:1
+  /// on the white raised tier.
+  static const lightTextTertiary = Color(0xFF6E6E74);
 
   // AMOLED — pure-black Midnight variant (user pref `lw_amoled`). Only
   // the base/shell surfaces collapse to black; text, outline and accent
-  // tokens are shared with the graphite theme so contrast is unchanged.
+  // tokens are shared with the dark theme so contrast is unchanged.
   static const amoledBackground = Color(0xFF000000);
   static const amoledSurface = Color(0xFF0A0A0A);
   static const amoledSurfaceRaised = Color(0xFF111111);
@@ -131,7 +131,7 @@ class WaveSurfaces {
     this.isCustom = false,
   });
 
-  /// Default graphite Midnight palette.
+  /// Default dark palette (Apple near-black ladder).
   static const graphite = WaveSurfaces(
     background: WaveColors.background,
     surface: WaveColors.surface,
@@ -174,10 +174,10 @@ class WaveSurfaces {
   /// A full surface ladder from one user colour.
   ///
   /// The hue is kept; saturation and lightness are clamped, and the steps
-  /// mirror the graphite ladder (0E → 16 → 1E → 26): each one a little
+  /// mirror the dark ladder (0D → 1C → 2C → 3A): each one a little
   /// lighter and a little less saturated, so raised layers never turn neon
-  /// on vivid bases. Light bases mirror the pearl layout: cards lighter
-  /// than the page, the rail and hover tiles slightly darker.
+  /// on vivid bases. Light bases mirror the iOS grouped layout: cards
+  /// lighter than the page, the rail and hover tiles slightly darker.
   ///
   /// HSL lightness doesn't track perceived brightness (a vivid green is
   /// far brighter than a blue at the same value), so the page is then

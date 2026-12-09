@@ -4,10 +4,13 @@ import '../theme/wave_icons.dart';
 
 /// Rebuilt navigation — music first, panels secondary.
 ///
+/// Labels follow the Apple Music vocabulary (Listen Now / Library
+/// collections / Downloaded); paths stay stable.
+///
 /// Layout:
-/// - Top: Home / Discover / Stats / Search (daily music use)
-/// - Middle: Liked / Albums / Artists / Playlists (your collections)
-/// - Then: Downloads
+/// - Top: Listen Now / Stats / Search (daily music use)
+/// - Middle: Favorites / Playlists / Podcasts (your collections)
+/// - Then: Downloaded
 /// - Bottom (pinned): Friends / Settings
 ///
 /// History stays routable but is not on the rail.
@@ -21,20 +24,20 @@ class WaveDestination {
 }
 
 const waveListenDestinations = [
-  WaveDestination('/home', 'Home', WaveIcons.home),
+  WaveDestination('/home', 'Listen Now', WaveIcons.home),
   WaveDestination('/stats', 'Stats', WaveIcons.stats),
   WaveDestination('/search', 'Search', WaveIcons.search),
   WaveDestination('/mixes', 'Mix Lab', WaveIcons.mixes),
 ];
 
 const waveCollectionDestinations = [
-  WaveDestination('/liked', 'Liked Songs', WaveIcons.liked),
+  WaveDestination('/liked', 'Favorites', WaveIcons.liked),
   WaveDestination('/playlists', 'Playlists', WaveIcons.playlists),
   WaveDestination('/podcasts', 'Podcasts', WaveIcons.podcasts),
 ];
 
 const waveOfflineDestinations = [
-  WaveDestination('/downloads', 'Downloads', WaveIcons.downloads),
+  WaveDestination('/downloads', 'Downloaded', WaveIcons.downloads),
 ];
 
 const waveSystemDestinations = [

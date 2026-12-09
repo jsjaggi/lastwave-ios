@@ -1,8 +1,8 @@
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:go_router/go_router.dart';
 
-/// Compact collection switcher shared by the Playlists, Liked Songs,
-/// and Downloads pages on iPhone and iPad.
+/// Compact collection switcher shared by the Playlists, Favorites,
+/// and Downloaded pages on iPhone and iPad.
 class WaveLibraryTabs extends StatelessWidget {
   final String activePath;
 
@@ -10,8 +10,8 @@ class WaveLibraryTabs extends StatelessWidget {
 
   static const _destinations = <(String, String)>[
     ('/playlists', 'Playlists'),
-    ('/liked', 'Liked Songs'),
-    ('/downloads', 'Downloads'),
+    ('/liked', 'Favorites'),
+    ('/downloads', 'Downloaded'),
   ];
 
   @override

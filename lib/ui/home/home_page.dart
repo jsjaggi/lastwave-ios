@@ -75,7 +75,7 @@ class _WaveHomePageState extends ConsumerState<WaveHomePage> {
                   child: WaveEntrance(
                     local: true,
                     child: _Header(
-                      greeting: 'Home',
+                      greeting: 'Listen Now',
                       onRefresh: () => _refreshHome(ref),
                     ),
                   ),
@@ -1116,8 +1116,8 @@ class _NativeQuickAccess extends StatelessWidget {
             children: const [
               Expanded(
                 child: _NativeQuickAccessTile(
-                  title: 'Liked Songs',
-                  subtitle: 'Your favorites',
+                  title: 'Favorites',
+                  subtitle: 'Your liked songs',
                   route: '/liked',
                   icon: WaveIcons.liked,
                   tint: WaveColors.danger,

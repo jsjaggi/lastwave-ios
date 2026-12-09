@@ -117,7 +117,7 @@ class _WaveDownloadsPageState extends ConsumerState<WaveDownloadsPage> {
                     rise: 10,
                     child: WaveCollectionHero(
                     overline: 'Offline',
-                    title: 'Downloads',
+                    title: 'Downloaded',
                     meta:
                         '${done.length} ${done.length == 1 ? 'track' : 'tracks'} available offline · ${all.length} total',
                     artworkUrl: heroArt,

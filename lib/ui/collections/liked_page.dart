@@ -162,7 +162,7 @@ class _WaveLikedPageState
               children: [
                 const WavePageHeader(
                   overline: 'Playlist',
-                  title: 'Liked Songs',
+                  title: 'Favorites',
                   subtitle: '0 tracks',
                 ),
                 const SizedBox(height: 8),
@@ -202,7 +202,7 @@ class _WaveLikedPageState
                     rise: 10,
                     child: WaveCollectionHero(
                     overline: 'Playlist',
-                    title: 'Liked Songs',
+                    title: 'Favorites',
                     meta:
                         '$mergedTotal tracks${_q.isNotEmpty ? ' · ${asGenerated().length} match' : ''}',
                     artworkUrl: cover,

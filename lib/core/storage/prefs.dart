@@ -348,7 +348,7 @@ class Prefs {
   Future<void> setAccentMode(String v) => _sp.setString('lw_accent_mode', v);
 
   bool get hasAccentColor => _sp.containsKey('lw_accent');
-  int get accentColor => _sp.getInt('lw_accent') ?? 0xFFE03030;
+  int get accentColor => _sp.getInt('lw_accent') ?? 0xFFFA233B;
   Future<void> setAccentColor(int v) => _sp.setInt('lw_accent', v);
 
   bool get dynamicNowPlaying => _sp.getBool('lw_dynamic_now_playing') ?? false;

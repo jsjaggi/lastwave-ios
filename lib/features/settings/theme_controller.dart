@@ -36,12 +36,11 @@ class ThemeState {
 class ThemeController extends StateNotifier<ThemeState> {
   final Prefs _prefs;
 
-  /// Dark always uses white; Light always uses black. Saved legacy custom
-  /// accents are intentionally ignored so the appearance switch has one
-  /// predictable accent in every part of the app.
-  static Color _accentFor(Prefs prefs) => prefs.themeMode == 'light'
-      ? const Color(0xFF000000)
-      : const Color(0xFFFFFFFF);
+  /// The Music red accent in both appearances, matching the Apple Music
+  /// identity. Saved legacy custom accents are intentionally ignored so
+  /// the appearance switch has one predictable accent in every part of
+  /// the app.
+  static Color _accentFor(Prefs prefs) => WaveColors.defaultAccent;
 
   ThemeController(this._prefs)
       : super(ThemeState(

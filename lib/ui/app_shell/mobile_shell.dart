@@ -28,7 +28,7 @@ import '../theme/wave_icons.dart';
 
 /// Four primary destinations shared by the iPhone and iPad navigation.
 const _phoneDestinations = <WaveDestination>[
-  WaveDestination('/home', 'Home', WaveIcons.home),
+  WaveDestination('/home', 'Listen Now', WaveIcons.home),
   WaveDestination('/search', 'Search', WaveIcons.search),
   WaveDestination('/playlists', 'Playlists', WaveIcons.playlists),
   WaveDestination('/settings', 'Settings', WaveIcons.settings),
@@ -36,7 +36,7 @@ const _phoneDestinations = <WaveDestination>[
 
 /// iPad uses the same four primary destinations in the same order.
 const _tabletDestinations = <WaveDestination>[
-  WaveDestination('/home', 'Home', WaveIcons.home),
+  WaveDestination('/home', 'Listen Now', WaveIcons.home),
   WaveDestination('/search', 'Search', WaveIcons.search),
   WaveDestination('/playlists', 'Playlists', WaveIcons.playlists),
   WaveDestination('/settings', 'Settings', WaveIcons.settings),

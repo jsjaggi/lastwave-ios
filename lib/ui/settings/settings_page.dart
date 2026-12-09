@@ -63,7 +63,7 @@ const _waveSettingsSections = [
   ('general', 'General', FluentIcons.settings),
   ('playback', 'Playback', FluentIcons.play),
   ('audio', 'Audio', FluentIcons.speakers),
-  ('downloads', 'Downloads', FluentIcons.download),
+  ('downloads', 'Downloaded', FluentIcons.download),
   ('library', 'Library', WaveIcons.library),
   ('lyrics', 'Lyrics', FluentIcons.microphone),
   ('appearance', 'Appearance', FluentIcons.brush),
@@ -808,7 +808,7 @@ class _Appearance extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final theme = ref.watch(themeControllerProvider);
     final controller = ref.read(themeControllerProvider.notifier);
-    final accentName = theme.isLight ? 'Black' : 'White';
+    final accentName = 'Music Red';
     final modeName = theme.isLight ? 'Light' : 'Dark';
 
     return Column(
@@ -858,7 +858,7 @@ class _Appearance extends ConsumerWidget {
                       children: [
                         Text('$accentName accent', style: WaveType.trackTitle),
                         Text(
-                          '$accentName is selected automatically in $modeName mode.',
+                          '$accentName stays the same in $modeName mode.',
                           style: WaveType.meta.copyWith(
                             color: waveTextSecondary(context),
                           ),

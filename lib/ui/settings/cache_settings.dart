@@ -20,7 +20,7 @@ class CacheSettings extends ConsumerStatefulWidget {
 
 /// Display names for the cache groups ([AppDatabase.cacheCaps]).
 const _groupLabels = {
-  'home': 'Home',
+  'home': 'Listen Now',
   'artist': 'Artist pages',
   'album': 'Albums',
   'playlist': 'Playlists',
